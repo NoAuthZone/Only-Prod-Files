@@ -38,8 +38,13 @@ code that actually runs:
 
 Static analysis only: Helm templates are not executed; third-party libraries
 are not copied, only code from the repository.
+
+Version 1.0 - https://github.com/NoAuthZone/Only-Prod-Files
 """
 from __future__ import annotations
+
+__version__ = "1.0"
+PROJECT_URL = "https://github.com/NoAuthZone/Only-Prod-Files"
 
 import argparse
 import fnmatch
@@ -1920,7 +1925,7 @@ code{{font:12.5px ui-monospace,SFMono-Regular,Consolas,monospace;overflow-wrap:a
 .badge.crit{{color:var(--crit);background:var(--critbg);border-color:transparent}}
 .badge.info{{color:var(--info);background:var(--infobg);border-color:transparent}}
 .filter{{width:100%;max-width:320px;padding:6px 10px;margin:0 0 10px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--fg);font:inherit}}
-footer{{color:var(--muted);font-size:12px;margin-top:28px}}
+footer{{color:var(--muted);font-size:12px;margin-top:28px}}footer a{{color:var(--accent)}}
 @media print{{details{{break-inside:avoid}}.filter{{display:none}}details:not([open])>*:not(summary){{display:block}}}}
 </style><script>(function(){{try{{var t=localStorage.getItem('opf.theme');if(t==='light'||t==='dark')document.documentElement.setAttribute('data-theme',t);}}catch(e){{}}}})();</script></head><body><div class="theme" role="group" aria-label="Theme"><button type="button" data-theme-set="auto" title="Follow system setting">Auto</button><button type="button" data-theme-set="light">Light</button><button type="button" data-theme-set="dark">Dark</button></div><main>
 <h1>{_e(title)}</h1>
@@ -1928,7 +1933,7 @@ footer{{color:var(--muted);font-size:12px;margin-top:28px}}
 <table class="meta">{meta}</table>
 <div class="tiles">{tiles_html}</div>
 {"".join(sections)}
-<footer>Static analysis with helm_project_files.py. Helm templates were not executed; third-party libraries are not included.</footer>
+<footer>Static analysis with helm_project_files.py {_e(__version__)} · <a href="{_e(PROJECT_URL)}" target="_blank" rel="noopener noreferrer">{_e(PROJECT_URL.replace("https://", ""))}</a>. Helm templates were not executed; third-party libraries are not included.</footer>
 </main>
 <script>
 function filterTable(inp,id){{var q=inp.value.toLowerCase();document.querySelectorAll('#'+id+' tbody tr').forEach(function(tr){{tr.style.display=tr.textContent.toLowerCase().indexOf(q)>-1?'':'none';}});}}
@@ -1956,6 +1961,7 @@ def write_reports(report: dict, args, out: Path) -> None:
             report["zip"] = str(z)
             print(f"\nZIP: {z}  ({z.stat().st_size / 1048576:.1f} MB)")
     report.setdefault("generated_at", datetime.now().strftime("%Y-%m-%d %H:%M"))
+    report.setdefault("tool", {"name": "helm_project_files.py", "version": __version__, "url": PROJECT_URL})
     report.setdefault("options", [a for a in sys.argv[1:] if a.startswith("--") and a not in ("--repo", "--output", "--report", "--html")])
     if args.report:
         Path(args.report).write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -2022,7 +2028,7 @@ def baseline_doc(entries: list[dict], source: str, root: str, output_zip: str | 
             x = _dir_name(x)
         return False
     keep_n = sum(1 for f in files if f["prod"])
-    return {"format": "only-prod-files/baseline", "version": 1,
+    return {"format": "only-prod-files/baseline", "version": 1, "tool_version": __version__, "tool_url": PROJECT_URL,
             "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "source": {"zip": source, "root": root}, "output_zip": output_zip, "helm_filter": bool(helm), "rules": rules,
             "skip_list": list(skip_list or []),
@@ -2123,7 +2129,8 @@ def plan_step(repo: Path, out: Path, rel, rules: list[dict], overrides: dict, pr
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0] + f" (Only Prod Files {__version__}, {PROJECT_URL})")
+    ap.add_argument("--version", action="version", version=f"helm_project_files.py {__version__} - {PROJECT_URL}")
     ap.add_argument("--repo", required=True, help="local repository root")
     ap.add_argument("--output", required=True, help="new folder for the copies (must not be inside --repo)")
     ap.add_argument("--report", help="write JSON report to this file")

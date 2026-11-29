@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Only Prod Files – rules, Helm analysis, log</title>
+<title>Only Prod Files 1.0 – rules, Helm analysis, log</title>
 <style>
 :root{--bg:#f7f7f5;--fg:#1d1d1b;--muted:#6b6b66;--card:#fff;--line:#e3e2dc;--accent:#2f5d8a;--accentfg:#fff;
 --ok:#2e7d4f;--okbg:#e6f3ea;--warn:#9a6200;--warnbg:#fbf0dc;--crit:#b3261e;--critbg:#fbe4e2;--info:#2f5d8a;--infobg:#e4edf6;--mark:#fff1a8}
@@ -13,6 +13,8 @@
 --accent:#8db4dc;--accentfg:#10161d;--ok:#7cc79a;--okbg:#1d2e23;--warn:#e0b25e;--warnbg:#33291a;--crit:#f08a82;--critbg:#3a1f1d;--info:#8db4dc;--infobg:#1c2836;--mark:#4a4220}
 :root{color-scheme:light dark}:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
 .selimghead{display:flex;flex-wrap:wrap;align-items:center;gap:4px}.selimghead .selrow{display:inline-flex}
+.sub a,footer a{color:var(--accent)}
+.ver{font-size:14px;font-weight:500;color:var(--muted);vertical-align:middle}
 .modsel{font:12px ui-monospace,SFMono-Regular,Consolas,monospace;max-width:260px;padding:2px 4px;background:var(--card);color:var(--fg);border:1px solid var(--line);border-radius:5px}
 .modsel.manual{border-color:var(--info);color:var(--info)}
 .theme{position:absolute;top:12px;right:14px;display:flex;border:1px solid var(--line);border-radius:7px;overflow:hidden;background:var(--card);z-index:50;font-size:12px}
@@ -107,13 +109,14 @@ details.helm-chart>summary{cursor:pointer;padding:4px 0}
 .loc:hover{color:var(--accent)}
 footer{color:var(--muted);font-size:12px;margin-top:24px}
 </style>
+<script>const APP_VERSION = "1.0", APP_URL = "https://github.com/NoAuthZone/Only-Prod-Files";</script>
 <script>(function(){try{var t=localStorage.getItem('opf.theme');if(t==='light'||t==='dark')document.documentElement.setAttribute('data-theme',t);}catch(e){}})();</script>
 </head>
 <body>
 <div class="theme" role="group" aria-label="Theme"><button type="button" data-theme-set="auto" title="Follow system setting">Auto</button><button type="button" data-theme-set="light">Light</button><button type="button" data-theme-set="dark">Dark</button></div>
 <main>
-<h1>Only Prod Files</h1>
-<p class="sub">Load a ZIP file or folder, apply rules, analyse Helm charts and create a cleaned ZIP. Everything runs locally in your browser.</p>
+<h1>Only Prod Files <span class="ver">v1.0</span></h1>
+<p class="sub">Load a ZIP file or folder, apply rules, analyse Helm charts and create a cleaned ZIP. Everything runs locally in your browser. · <a href="https://github.com/NoAuthZone/Only-Prod-Files" target="_blank" rel="noopener noreferrer">GitHub</a></p>
 
 <section class="card">
   <h2>1 · Load</h2>
@@ -222,7 +225,7 @@ footer{color:var(--muted);font-size:12px;margin-top:24px}
   </div>
 </div>
 
-<footer>Rules identical to <span class="mono">helm_project_files.py --rules</span> (export via "Export rules"). Files are only deleted after confirmation and only in the loaded folder.</footer>
+<footer>Rules identical to <span class="mono">helm_project_files.py --rules</span> (export via "Export rules"). Files are only deleted after confirmation and only in the loaded folder.<br>Only Prod Files v1.0 · <a href="https://github.com/NoAuthZone/Only-Prod-Files" target="_blank" rel="noopener noreferrer">github.com/NoAuthZone/Only-Prod-Files</a></footer>
 </main>
 
 <script>
@@ -2144,7 +2147,7 @@ function buildBaseline(entries, opts){
   const underDelete = d => { for (let x = dirName(d); x; x = dirName(x)) if (folders.has(x) && status(folders.get(x)) === "delete") return true; return false; };
   const skipGlobs = skippedRows.map(r => r.path);
   const keep = files.filter(f => f.prod).length;
-  return {format: "only-prod-files/baseline", version: 1, generated_at: new Date().toISOString().slice(0, 19) + "Z",
+  return {format: "only-prod-files/baseline", version: 1, tool_version: APP_VERSION, tool_url: APP_URL, generated_at: new Date().toISOString().slice(0, 19) + "Z",
     source: {zip, root: opts.root}, output_zip: opts.outputZip || null, helm_filter: !!opts.helm, rules: opts.rules,
     skip_list: opts.skipList || [],
     summary: {files: files.length, keep, delete: files.length - keep, folders: folderRows.length, skipped_folders: skippedRows.length},
