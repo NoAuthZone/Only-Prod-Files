@@ -1,0 +1,2396 @@
+#!/usr/bin/env python3
+"""Copy Helm charts and the files they explicitly reference into a new folder.
+
+Example:
+    python helm_project_files.py --repo C:\\work\\projekt --output C:\\work\\auswahl \\
+        --report C:\\work\\fundstellen.json
+
+For every chart (a directory with Chart.yaml) the script reads Chart.yaml,
+values*.yaml, values.schema.json and everything under templates/. It copies
+these chart files plus every repository file they reference:
+
+  * .Files.Get / GetBytes / Lines / Glob with a literal path
+  * .Files.* with a .Values.x.y argument whose default in values.yaml is a path
+  * literal file names or relative paths that exist in the chart or repository
+  * local subcharts (charts/ directory, file:// dependencies)
+
+It also reports, but does not copy:
+  * absolute container paths (e.g. /opt/app/conf/x.properties)
+  * .Files.* calls it cannot resolve statically
+  * referenced files that do not exist (e.g. certificates the user must supply)
+  * remote chart dependencies
+
+With --prod-code the script additionally builds a folder of the production
+code that actually runs:
+  1. collect the images the chart deploys (values*.yaml, templates; plain
+     Kubernetes manifests when there is no chart or with --manifests)
+  2. map each image to the module that builds it (skaffold incl. jib.project,
+     Maven artifactId / jib / docker image names, Gradle projects, folders with
+     a Dockerfile or language build file, then fuzzy name matching)
+  3. add internal module dependencies (Maven/Gradle, test scope excluded) and
+     parent/BOM poms
+  4. copy only production files: src/main etc. without src/test, src/it, ...;
+     in other projects without tests/, __tests__/, test_*.py, *_test.go,
+     *.spec.ts ...; chart test pods (templates/tests, helm test hooks) are dropped
+
+    python helm_project_files.py --repo C:\\work\\projekt --output C:\\work\\prod \\
+        --report C:\\work\\prod.json --prod-code
+
+Static analysis only: Helm templates are not executed; third-party libraries
+are not copied, only code from the repository.
+"""
+from __future__ import annotations
+
+import argparse
+import fnmatch
+import json
+import os
+import re
+import shutil
+import sys
+import xml.etree.ElementTree as ET
+from collections import defaultdict
+from pathlib import Path
+
+try:
+    import yaml  # optional, needed only to resolve .Values.x.y references
+except ImportError:  # pragma: no cover
+    yaml = None
+
+FILES_FUNCS = r"Get|GetBytes|Glob|Lines"
+FILES_LITERAL = re.compile(r"\.Files\.(" + FILES_FUNCS + r")\s+([\"'`])(.*?)\2")
+FILES_VALUES = re.compile(r"\.Files\.(" + FILES_FUNCS + r")\s+\$?\.Values((?:\.[A-Za-z0-9_-]+)+)")
+FILES_ANY = re.compile(r"\.Files\.(" + FILES_FUNCS + r")\b")
+ACTION = re.compile(r"{{.*?}}", re.DOTALL)
+
+# Literal file name or slash-separated path ending in an extension.
+PATH_TOKEN = re.compile(
+    r"(?<![A-Za-z0-9_./-])/?(?:\.\.?/)*[A-Za-z0-9_.-]+"
+    r"(?:/[A-Za-z0-9_.-]+)*\.[A-Za-z0-9_-]+(?![A-Za-z0-9_/])"
+)
+ABS_PATH = re.compile(r"(?<![A-Za-z0-9_.:/#$~-])(/(?:[A-Za-z0-9_.@-]+/)*[A-Za-z0-9_.@-]+)")
+
+SKIP_DIRS = {".git", "node_modules", "target", "build", ".gradle", ".idea", "__pycache__", ".venv", "venv", "dist"}
+SKIP_ROOT = None          # repository root; path entries of the skip list are relative to it
+_SKIP = {"names": set(), "name_re": [], "path_re": []}
+
+
+def _skip_glob_re(pat: str):
+    """Same as skipGlobRe in only-prod-files.html: * and ? stay inside one folder, ** spans folders."""
+    out, i = "", 0
+    while i < len(pat):
+        if pat.startswith("**/", i):
+            out += "(?:.*/)?"; i += 3
+        elif pat.startswith("**", i):
+            out += ".*"; i += 2
+        elif pat[i] == "*":
+            out += "[^/]*"; i += 1
+        elif pat[i] == "?":
+            out += "[^/]"; i += 1
+        else:
+            out += re.escape(pat[i]); i += 1
+    return re.compile("^" + out + "$")
+
+
+def compile_skip() -> None:
+    """Skip entries: a name or name glob skips every folder with that name; an entry with '/' is a path glob from the root."""
+    _SKIP["names"], _SKIP["name_re"], _SKIP["path_re"] = set(), [], []
+    for e in SKIP_DIRS:
+        e = e.replace("\\", "/")
+        anchored = "/" in e
+        e = re.sub(r"^\./", "", e)
+        e = re.sub(r"/+$", "", re.sub(r"/\*$", "", e))
+        if not e:
+            continue
+        if anchored:
+            _SKIP["path_re"].append(_skip_glob_re(e))
+        elif "*" in e or "?" in e:
+            _SKIP["name_re"].append(_skip_glob_re(e))
+        else:
+            _SKIP["names"].add(e)
+
+
+def skip_dir(rel_path: str) -> bool:
+    name = rel_path.rsplit("/", 1)[-1]
+    return (name in _SKIP["names"] or any(r.match(name) for r in _SKIP["name_re"])
+            or any(r.match(rel_path) for r in _SKIP["path_re"]))
+
+
+def skip_abs(p: Path) -> bool:
+    if SKIP_ROOT is not None:
+        try:
+            return skip_dir(p.relative_to(SKIP_ROOT).as_posix())
+        except ValueError:
+            pass
+    return skip_dir(p.name)
+
+
+def skipped_ancestor(parts) -> str | None:
+    parts = list(parts)
+    for i in range(1, len(parts) + 1):
+        d = "/".join(parts[:i])
+        if skip_dir(d):
+            return d
+    return None
+
+
+compile_skip()
+BUILD_DIRS = {"target", "build"}  # searched only with --include-generated
+
+# Build-time chart generators: (file name glob, regex, description)
+GENERATORS = [
+    ("pom.xml", r"<artifactId>quarkus-helm</artifactId>", "Quarkus Helm extension (quarkus-helm)"),
+    ("pom.xml", r"<artifactId>jkube-kubernetes-maven-plugin|<artifactId>kubernetes-maven-plugin", "Eclipse JKube (k8s:helm)"),
+    ("pom.xml", r"<artifactId>dekorate-helm|<artifactId>helm-annotations", "Dekorate Helm"),
+    ("pom.xml", r"<artifactId>helm-maven-plugin", "helm-maven-plugin"),
+    ("build.gradle*", r"quarkus-helm|org\.eclipse\.jkube|helm", "Gradle Helm plugin / quarkus-helm"),
+    ("application.properties", r"^\s*quarkus\.helm\.", "quarkus.helm.* configuration"),
+    ("*.sh", r"\bhelm\s+(package|create)\b|Chart\.yaml", "shell script that creates/packages a chart"),
+]
+QUOTE_OPENERS = set(" \t[{,:=(")
+SYSTEM_PREFIXES = ("/dev/", "/proc/", "/sys/", "/bin/", "/usr/bin/", "/usr/sbin/")
+FS_ROOTS = ("/opt", "/etc", "/var", "/tmp", "/home", "/usr", "/srv", "/data", "/mnt", "/app",
+            "/config", "/run", "/root", "/secrets", "/certs", "/keys", "/tests", "/workspace", "/deployments")
+
+
+def path_kind(p: str) -> str:
+    """'filesystem' for typical container/host paths or names with an extension, else 'url'."""
+    first = "/" + p.strip("/").split("/")[0]
+    if first in FS_ROOTS or re.search(r"\.[A-Za-z0-9]{1,6}$", p):
+        return "filesystem"
+    return "url"
+
+
+def inside(path: Path, parent: Path) -> bool:
+    return path == parent or parent in path.parents
+
+
+# --------------------------------------------------------------------------- #
+# Text scanning
+# --------------------------------------------------------------------------- #
+def blank_actions(text: str) -> str:
+    """Replace {{ ... }} with spaces but keep newlines so line numbers stay right."""
+    return ACTION.sub(lambda m: re.sub(r"[^\n]", " ", m.group()), text)
+
+
+def split_line(line: str) -> tuple[list[str], str]:
+    """Return (quoted strings, unquoted rest) for one YAML-ish line.
+
+    A quote only opens a string at the line start or after whitespace or a
+    YAML separator, so apostrophes in plain text ("don't") are left alone.
+    '#' starts a comment only at line start or after whitespace.
+    """
+    quoted, rest = [], []
+    i, n = 0, len(line)
+    while i < n:
+        ch = line[i]
+        prev = line[i - 1] if i else " "
+        if ch in "\"'" and prev in QUOTE_OPENERS:
+            j, buf = i + 1, []
+            while j < n:
+                c = line[j]
+                if ch == '"' and c == "\\" and j + 1 < n:
+                    buf.append(line[j + 1]); j += 2; continue
+                if ch == "'" and c == "'" and j + 1 < n and line[j + 1] == "'":
+                    buf.append("'"); j += 2; continue
+                if c == ch:
+                    break
+                buf.append(c); j += 1
+            if j >= n:  # unterminated: treat as plain text
+                rest.append(line[i:]); break
+            quoted.append("".join(buf)); rest.append(" "); i = j + 1; continue
+        if ch == "#" and prev in " \t":
+            break
+        rest.append(ch); i += 1
+    return quoted, "".join(rest)
+
+
+def candidates(text: str):
+    """Yield (line_no, token) for literal path candidates outside Helm actions."""
+    for no, line in enumerate(blank_actions(text).splitlines(), 1):
+        quoted, rest = split_line(line)
+        for q in quoted:
+            q = q.strip()
+            if PATH_TOKEN.fullmatch(q) or ABS_PATH.fullmatch(q):
+                yield no, q
+            else:  # e.g. "-Dconfig=/opt/app/conf.yaml" or "a.sh b.sh"
+                for m in PATH_TOKEN.finditer(q):
+                    yield no, m.group()
+        for m in PATH_TOKEN.finditer(rest):
+            yield no, m.group()
+
+
+def safe_relative(token: str) -> Path | None:
+    if not token or any(c in token for c in " \t\r\n{}$:*?\\|@<>\"'"):
+        return None
+    if token.startswith("/") or "://" in token:
+        return None
+    parts = token.split("/")
+    if any(p == "" for p in parts):
+        return None
+    return Path(*parts)
+
+
+# --------------------------------------------------------------------------- #
+# Charts
+# --------------------------------------------------------------------------- #
+INCLUDE_GENERATED = False
+
+
+def find_generators(repo: Path, skip: set[Path], limit: int = 20) -> list[tuple[str, int, str]]:
+    hits = []
+    for path in walk_files(repo, skip):
+        for pattern, regex, desc in GENERATORS:
+            if fnmatch.fnmatch(path.name, pattern):
+                try:
+                    text = path.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    continue
+                m = re.search(regex, text, re.MULTILINE)
+                if m:
+                    hits.append((path.relative_to(repo).as_posix(), text.count("\n", 0, m.start()) + 1, desc))
+                    break
+        if len(hits) >= limit:
+            break
+    return hits
+
+
+def walk_files(root: Path, skip: set[Path]):
+    for dirpath, dirnames, filenames in os.walk(root):
+        d = Path(dirpath)
+        dirnames[:] = [x for x in dirnames
+                       if (not skip_abs(d / x) or (INCLUDE_GENERATED and x in BUILD_DIRS))
+                       and (d / x).resolve() not in skip]
+        for f in filenames:
+            yield d / f
+
+
+def discover_charts(repo: Path, requested: list[str], skip: set[Path]) -> list[Path]:
+    charts: list[Path] = []
+    if requested:
+        for name in requested:
+            path = (repo / name).resolve()
+            if path.name == "Chart.yaml":
+                path = path.parent
+            if not inside(path, repo):
+                sys.exit(f"error: chart outside repository: {name}")
+            if not (path / "Chart.yaml").is_file():
+                sys.exit(f"error: no Chart.yaml in {path}")
+            charts.append(path)
+    else:
+        charts = sorted({p.parent.resolve() for p in walk_files(repo, skip) if p.name == "Chart.yaml"})
+    return charts
+
+
+def chart_sources(chart: Path):
+    for path in sorted(chart.iterdir()):
+        if path.is_file() and (
+            path.name in ("Chart.yaml", "values.schema.json", ".helmignore")
+            or fnmatch.fnmatch(path.name, "values*.yaml")
+            or fnmatch.fnmatch(path.name, "values*.yml")
+        ):
+            yield path
+    templates = chart / "templates"
+    if templates.is_dir():
+        for path in sorted(templates.rglob("*")):
+            if path.is_file():
+                yield path
+
+
+def load_yaml(path: Path):
+    if yaml is None or not path.is_file():
+        return None
+    try:
+        return yaml.safe_load(path.read_text(encoding="utf-8", errors="replace"))
+    except Exception:
+        return None
+
+
+def lookup(values, dotted: str):
+    node = values
+    for key in dotted.strip(".").split("."):
+        if not isinstance(node, dict) or key not in node:
+            return None
+        node = node[key]
+    return node if isinstance(node, str) else None
+
+
+def dependencies(chart: Path):
+    """Yield (name, repository) from Chart.yaml (apiVersion v2) or requirements.yaml (v1)."""
+    for fname in ("Chart.yaml", "requirements.yaml"):
+        data = load_yaml(chart / fname)
+        if isinstance(data, dict):
+            for dep in data.get("dependencies") or []:
+                if isinstance(dep, dict):
+                    yield str(dep.get("name", "?")), str(dep.get("repository", ""))
+
+
+# --------------------------------------------------------------------------- #
+# Main analysis
+# --------------------------------------------------------------------------- #
+class Result:
+    def __init__(self):
+        self.copy: dict[Path, set[str]] = defaultdict(set)  # file -> reasons
+        self.missing: list[dict] = []
+        self.container_paths: dict[str, set[str]] = defaultdict(set)
+        self.dynamic: list[dict] = []
+        self.remote_deps: list[dict] = []
+
+
+def resolve_ref(token: str, chart: Path, repo: Path) -> list[Path]:
+    rel = safe_relative(token)
+    if rel is None:
+        return []
+    for base in (chart, repo):
+        p = (base / rel).resolve()
+        if inside(p, repo) and p.is_file():
+            return [p]
+    return []
+
+
+def glob_ref(pattern: str, chart: Path, repo: Path) -> list[Path]:
+    # Helm globs are relative to the chart root; '**' crosses directories.
+    if pattern.startswith("/") or ".." in pattern.split("/"):
+        return []
+    hits = []
+    for p in chart.glob(pattern):
+        p = p.resolve()
+        if p.is_file() and inside(p, repo):
+            hits.append(p)
+    return hits
+
+
+def analyse_chart(chart: Path, repo: Path, res: Result, rel) -> list[Path]:
+    """Analyse one chart, return local subcharts to analyse next."""
+    values = load_yaml(chart / "values.yaml") or {}
+    subcharts: list[Path] = []
+
+    for src in chart_sources(chart):
+        res.copy[src.resolve()].add(f"chart file of {rel(chart)}")
+        try:
+            text = src.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        lines = text.splitlines()
+
+        # .Files.* calls (inside Helm actions)
+        for action in ACTION.finditer(text):
+            body = action.group()
+            if not FILES_ANY.search(body):
+                continue
+            line_no = text.count("\n", 0, action.start()) + 1
+            where = f"{rel(src)}:{line_no}"
+            handled = 0
+            for m in FILES_LITERAL.finditer(body):
+                handled += 1
+                func, arg = m.group(1), m.group(3)
+                hits = glob_ref(arg, chart, repo) if func == "Glob" else resolve_ref(arg, chart, repo)
+                if hits:
+                    for h in hits:
+                        res.copy[h].add(f".Files.{func} \"{arg}\" @ {where}")
+                else:
+                    entry = {"reference": arg, "via": f".Files.{func}", "at": where}
+                    rp = safe_relative(arg)
+                    if rp and (chart / rp).exists():
+                        entry["note"] = "exists but resolves outside the repository (symlink?) - not copied"
+                    res.missing.append(entry)
+            for m in FILES_VALUES.finditer(body):
+                handled += 1
+                func, key = m.group(1), m.group(2)
+                arg = lookup(values, key)
+                if arg is None:
+                    res.dynamic.append({"at": where, "call": f".Files.{func} .Values{key}",
+                                        "note": "no string default in values.yaml" if yaml else "PyYAML not installed"})
+                    continue
+                hits = glob_ref(arg, chart, repo) if func == "Glob" else resolve_ref(arg, chart, repo)
+                if hits:
+                    for h in hits:
+                        res.copy[h].add(f".Files.{func} .Values{key}=\"{arg}\" @ {where}")
+                else:
+                    res.missing.append({"reference": arg, "via": f".Files.{func} .Values{key}", "at": where,
+                                        "note": "default from values.yaml; must be supplied at install time"})
+            if handled < len(FILES_ANY.findall(body)):
+                res.dynamic.append({"at": where, "call": " ".join(body.split())[:160]})
+
+        # Literal paths outside actions
+        for line_no, token in candidates(text):
+            where = f"{rel(src)}:{line_no}"
+            if token.startswith("/"):
+                if not token.startswith(SYSTEM_PREFIXES):
+                    res.container_paths[token].add(where)
+                continue
+            for h in resolve_ref(token, chart, repo):
+                if h != src.resolve():
+                    res.copy[h].add(f"literal \"{token}\" @ {where}")
+        # absolute paths also appear embedded in values like -Dx=/opt/a.conf
+        for line_no, line in enumerate(blank_actions(text).splitlines(), 1):
+            quoted, rest = split_line(line)
+            for chunk in quoted + [rest]:
+                for m in ABS_PATH.finditer(chunk):
+                    p = m.group(1)
+                    if "/" in p[1:] and not p.startswith(SYSTEM_PREFIXES):
+                        res.container_paths[p].add(f"{rel(src)}:{line_no}")
+        del lines
+
+    # Dependencies
+    for name, repository in dependencies(chart):
+        if repository.startswith("file://"):
+            target = (chart / repository[len("file://"):]).resolve()
+            if inside(target, repo) and skipped_ancestor(target.relative_to(repo).parts) and not INCLUDE_GENERATED:
+                pass                                # subchart lies in a skipped folder: not read (same as the browser)
+            elif inside(target, repo) and (target / "Chart.yaml").is_file():
+                subcharts.append(target)
+            else:
+                res.missing.append({"reference": repository, "via": f"dependency {name}", "at": rel(chart / "Chart.yaml")})
+        elif repository:
+            res.remote_deps.append({"chart": rel(chart), "name": name, "repository": repository})
+    charts_dir = chart / "charts"
+    if charts_dir.is_dir():
+        for sub in sorted(charts_dir.iterdir()):
+            if sub.is_dir() and inside(sub.resolve(), repo) and skipped_ancestor(sub.resolve().relative_to(repo).parts) and not INCLUDE_GENERATED:
+                continue
+            if (sub / "Chart.yaml").is_file():
+                subcharts.append(sub.resolve())
+            elif sub.suffix == ".tgz" and sub.is_file():
+                res.copy[sub.resolve()].add(f"packaged subchart of {rel(chart)}")
+    return subcharts
+
+
+# --------------------------------------------------------------------------- #
+# Hidden charts: packaged archives, deployment-tool references, skipped dirs
+# --------------------------------------------------------------------------- #
+import io as _io
+import tarfile as _tarfile
+import zipfile as _zipfile
+
+ARCHIVE_RX = re.compile(r"\.(tgz|tar\.gz|zip)$", re.I)
+ARCHIVE_MAX = 50 * 1048576       # archive size limit
+MEMBER_MAX = 2 * 1048576         # per text member
+ARCHIVE_TOTAL_MAX = 200 * 1048576
+
+
+def archive_members(path: Path) -> dict[str, str] | None:
+    """Text members of a .tgz/.tar.gz/.zip if it contains a Chart.yaml (read in memory, never extracted)."""
+    try:
+        if path.stat().st_size > ARCHIVE_MAX:
+            return None
+        out, total = {}, 0
+        if path.name.lower().endswith(".zip"):
+            with _zipfile.ZipFile(path) as z:
+                infos = [i for i in z.infolist() if not i.is_dir()]
+                if not any(i.filename.rsplit("/", 1)[-1] == "Chart.yaml" for i in infos):
+                    return None
+                for i in infos:
+                    if i.file_size <= MEMBER_MAX and total + i.file_size <= ARCHIVE_TOTAL_MAX:
+                        out[i.filename] = z.read(i).decode("utf-8", "replace"); total += i.file_size
+        else:
+            with _tarfile.open(path, "r:*") as t:
+                mems = [m for m in t.getmembers() if m.isfile()]
+                if not any(m.name.rsplit("/", 1)[-1] == "Chart.yaml" for m in mems):
+                    return None
+                for m in mems:
+                    if m.size <= MEMBER_MAX and total + m.size <= ARCHIVE_TOTAL_MAX:
+                        fh = t.extractfile(m)
+                        if fh:
+                            out[m.name] = fh.read().decode("utf-8", "replace"); total += m.size
+        return out
+    except (OSError, _tarfile.TarError, _zipfile.BadZipFile, EOFError):
+        return None
+
+
+def archive_charts(repo: Path, skip: set[Path], rel) -> list[dict]:
+    found = []
+    for f in walk_files(repo, skip):
+        if not ARCHIVE_RX.search(f.name):
+            continue
+        mem = archive_members(f)
+        if not mem:
+            continue
+        for root in sorted({n.rsplit("/", 1)[0] if "/" in n else "" for n in mem if n.rsplit("/", 1)[-1] == "Chart.yaml"}):
+            pre = f"{root}/" if root else ""
+            chart = {}
+            if yaml is not None:
+                try:
+                    chart = yaml.safe_load(mem.get(pre + "Chart.yaml", "")) or {}
+                except Exception:
+                    chart = {}
+            values = {n: t for n, t in mem.items() if "/" not in n[len(pre):] and n.startswith(pre)
+                      and fnmatch.fnmatch(n[len(pre):], "values*.y*ml")}
+            templates = {n: t for n, t in mem.items() if n.startswith(pre + "templates/") and re.search(r"\.ya?ml$", n)
+                         and not {"tests", "test"} & set(n[len(pre):].split("/"))}
+            found.append({"archive": rel(f), "root": root, "name": str(chart.get("name", "")) if isinstance(chart, dict) else "",
+                          "version": str(chart.get("version", "")) if isinstance(chart, dict) else "",
+                          "values": values, "templates": templates})
+    return found
+
+
+def _docs(text: str):
+    if yaml is None:
+        return []
+    try:
+        return [d for d in yaml.safe_load_all(blank_actions(text)) if isinstance(d, dict)]
+    except Exception:
+        return []
+
+
+def _norm_rel(*parts: str) -> str | None:
+    out = []
+    for seg in "/".join(p for p in parts if p).split("/"):
+        if seg in ("", "."):
+            continue
+        if seg == "..":
+            if not out:
+                return None
+            out.pop()
+        else:
+            out.append(seg)
+    return "/".join(out)
+
+
+def deploy_refs(repo: Path, rel) -> dict:
+    """Charts and values referenced by helmfile, Argo CD, Flux and Kustomize (skipped dirs included)."""
+    res = {"releases": [], "values_files": [], "inline": [], "ref_files": [], "local_charts": []}
+
+    def chart_dir(p):
+        return p is not None and (repo / p / "Chart.yaml").is_file()
+
+    def add_values(path, owner):
+        if path and (repo / path).is_file() and path not in res["values_files"]:
+            res["values_files"].append(path)
+
+    for f in sorted(walk_files(repo, set())):
+        name = f.name
+        if not re.search(r"\.(ya?ml|gotmpl)$", name) or testlike_path(f.relative_to(repo).parts[:-1]):
+            continue
+        r = rel(f); d = r.rsplit("/", 1)[0] if "/" in r else ""
+        try:
+            text = f.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if not re.search(r"releases:|argoproj\.io|helm\.toolkit\.fluxcd\.io|helmCharts:", text):
+            continue
+        used = False
+        for doc in _docs(text):
+            if re.match(r"helmfile", name) and isinstance(doc.get("releases"), list):
+                for rl in doc["releases"]:
+                    if not isinstance(rl, dict) or not rl.get("chart"):
+                        continue
+                    ch = str(rl["chart"]); local = _norm_rel(d, ch) if ch.startswith((".", "/")) else None
+                    vals = [_norm_rel(d, str(v)) for v in rl.get("values") or [] if isinstance(v, str)]
+                    res["releases"].append({"tool": "helmfile", "file": r, "name": str(rl.get("name", "")), "chart": ch,
+                                            "local": local if chart_dir(local) else None, "values": [v for v in vals if v]})
+                    for v in vals:
+                        add_values(v, r)
+                    for v in rl.get("values") or []:
+                        if isinstance(v, dict):
+                            res["inline"].append((f"{r}:releases.{rl.get('name', '')}.values", v))
+                    used = True
+            kind, api = str(doc.get("kind", "")), str(doc.get("apiVersion", ""))
+            spec = doc.get("spec") if isinstance(doc.get("spec"), dict) else {}
+            if kind in ("Application", "ApplicationSet") and "argoproj.io" in api:
+                srcs = [spec.get("source")] + list(spec.get("sources") or [])
+                if kind == "ApplicationSet" and isinstance(spec.get("template"), dict):
+                    ts = spec["template"].get("spec") or {}
+                    srcs += [ts.get("source")] + list(ts.get("sources") or [])
+                for src in srcs:
+                    if not isinstance(src, dict):
+                        continue
+                    helm = src.get("helm") if isinstance(src.get("helm"), dict) else {}
+                    if src.get("path"):
+                        local = _norm_rel(str(src["path"]))
+                        vals = [_norm_rel(local or "", str(v)) for v in helm.get("valueFiles") or []]
+                        res["releases"].append({"tool": "Argo CD", "file": r, "name": str((doc.get("metadata") or {}).get("name", "")),
+                                                "chart": str(src["path"]), "local": local if chart_dir(local) else None, "values": [v for v in vals if v]})
+                        for v in vals:
+                            add_values(v, r)
+                    elif src.get("chart"):
+                        res["releases"].append({"tool": "Argo CD", "file": r, "name": str((doc.get("metadata") or {}).get("name", "")),
+                                                "chart": f"{src.get('repoURL', '')} {src['chart']}".strip(), "local": None, "values": []})
+                    if isinstance(helm.get("valuesObject"), dict):
+                        res["inline"].append((f"{r}:spec.source.helm.valuesObject", helm["valuesObject"]))
+                    if isinstance(helm.get("values"), str) and yaml is not None:
+                        try:
+                            v = yaml.safe_load(helm["values"])
+                            if isinstance(v, dict):
+                                res["inline"].append((f"{r}:spec.source.helm.values", v))
+                        except Exception:
+                            pass
+                    used = True
+            if kind == "HelmRelease" and "fluxcd.io" in api:
+                cs = ((spec.get("chart") or {}).get("spec") or {}) if isinstance(spec.get("chart"), dict) else {}
+                ch = str(cs.get("chart", ""))
+                local = _norm_rel(ch) if ch.startswith((".", "/")) or "/" in ch else None
+                vals = [_norm_rel(str(v)) for v in cs.get("valuesFiles") or []]
+                res["releases"].append({"tool": "Flux", "file": r, "name": str((doc.get("metadata") or {}).get("name", "")),
+                                        "chart": ch, "local": local if chart_dir(local) else None, "values": [v for v in vals if v]})
+                for v in vals:
+                    add_values(v, r)
+                if isinstance(spec.get("values"), dict):
+                    res["inline"].append((f"{r}:spec.values", spec["values"]))
+                used = True
+            if isinstance(doc.get("helmCharts"), list):
+                home = str((doc.get("helmGlobals") or {}).get("chartHome", "charts")) if isinstance(doc.get("helmGlobals"), dict) else "charts"
+                for hc in doc["helmCharts"]:
+                    if not isinstance(hc, dict) or not hc.get("name"):
+                        continue
+                    local = _norm_rel(d, home, str(hc["name"]))
+                    vf = _norm_rel(d, str(hc["valuesFile"])) if hc.get("valuesFile") else None
+                    res["releases"].append({"tool": "Kustomize", "file": r, "name": str(hc.get("releaseName", hc["name"])),
+                                            "chart": f"{hc.get('repo', '')} {hc['name']}".strip(), "local": local if chart_dir(local) else None,
+                                            "values": [vf] if vf else []})
+                    add_values(vf, r)
+                    if isinstance(hc.get("valuesInline"), dict):
+                        res["inline"].append((f"{r}:helmCharts.{hc['name']}.valuesInline", hc["valuesInline"]))
+                    used = True
+        if used:
+            res["ref_files"].append(r)
+    res["local_charts"] = sorted({x["local"] for x in res["releases"] if x["local"]})
+    return res
+
+
+def skipped_charts(repo: Path, rel) -> list[str]:
+    """Chart.yaml files inside directories that the normal scan skips (build/, target/ ...)."""
+    out = []
+    for dirpath, dirnames, filenames in os.walk(repo):
+        dirnames[:] = [x for x in dirnames if x not in (".git", "node_modules")]
+        if "Chart.yaml" in filenames:
+            parts = Path(dirpath).relative_to(repo).parts
+            if skipped_ancestor(parts):
+                out.append(rel(Path(dirpath) / "Chart.yaml"))
+    return sorted(out)
+
+
+def extra_images(arch: list[dict], refs: dict, repo: Path, rel) -> dict:
+    """Images from packaged charts, external values files and inline values."""
+    acc: dict[str, set[str]] = {}
+    for a in arch:
+        for n, t in sorted(a["values"].items()):
+            if yaml is not None:
+                try:
+                    data = yaml.safe_load(t)
+                except Exception:
+                    data = None
+                if isinstance(data, dict):
+                    images_from_values(data, f"{a['archive']}!/{n}", acc)
+        for n, t in sorted(a["templates"].items()):
+            bt = blank_actions(t)
+            for m in IMAGE_LINE.finditer(bt):
+                acc.setdefault(m.group(1), set()).add(f"{a['archive']}!/{n}:{bt.count(chr(10), 0, m.start()) + 1}")
+    for vf in refs["values_files"]:
+        data = load_yaml(repo / vf)
+        if isinstance(data, dict):
+            images_from_values(data, vf, acc)
+    for where, data in refs["inline"]:
+        images_from_values(data, where, acc)
+    return acc
+
+
+# --------------------------------------------------------------------------- #
+# Browser settings: rule config (file / inline / base64) and Helm selection
+# --------------------------------------------------------------------------- #
+import base64 as _b64
+
+
+def load_rule_config(args) -> dict | None:
+    """Rule configuration as exported by only-prod-files.html: {rules, overrides, helmFilter, helmSelection}."""
+    raw = None
+    if args.rules:
+        raw = Path(args.rules).read_text(encoding="utf-8")
+    elif args.rules_inline:
+        raw = args.rules_inline
+    elif args.rules_b64:
+        try:
+            raw = _b64.b64decode(args.rules_b64.encode("ascii")).decode("utf-8")
+        except Exception as e:
+            raise SystemExit(f"error: --rules-b64 is not valid base64: {e}")
+    if raw is None:
+        return None
+    try:
+        data = json.loads(raw)
+    except ValueError as e:
+        raise SystemExit(f"error: rule configuration is not valid JSON: {e}")
+    if isinstance(data, list):
+        data = {"rules": data}
+    rules = data.get("rules") or []
+    for r in rules:
+        if r.get("scope") not in RULE_SCOPE_DE or r.get("action") not in RULE_ACTION_DE or r.get("match") not in RULE_MATCH_DE \
+                or (r.get("area") or "all") not in RULE_AREA_DE:
+            raise SystemExit(f"error: invalid rule: {r}")
+    return {"rules": rules,
+            "overrides": {k: v for k, v in (data.get("overrides") or {}).items() if v in ("keep", "delete")},
+            "helmFilter": data.get("helmFilter"),
+            "helmSelection": set(str(x) for x in data.get("helmSelection") or []),
+            "imageMap": {str(k): str(v) for k, v in (data.get("imageMap") or {}).items()}}
+
+
+class HelmSelection:
+    """Same semantics as the selection tree in only-prod-files.html (keys c:, v:, r:, i:, img:, m:)."""
+
+    def __init__(self, off: set, charts: list[str], releases: list[dict], inline: list[tuple], ext_values: list[str]):
+        self.off, self.charts, self.releases, self.ext_values = off, charts, releases, ext_values
+        self.inline = [(w, w.split(":", 1)[0]) for w, _ in inline]
+
+    def on(self, key):
+        return key not in self.off
+
+    @staticmethod
+    def dkey(c):
+        return "" if c == "." else c
+
+    def parent(self, c):
+        k, best = self.dkey(c), None
+        for x in self.charts:
+            d = self.dkey(x)
+            if d != k and (k != "" if d == "" else k.startswith(d + "/")) and (best is None or len(d) > len(self.dkey(best))):
+                best = x
+        return best
+
+    def chart_active(self, c):
+        if c is None:
+            return True
+        if not self.on("c:" + c):
+            return False
+        p = self.parent(c)
+        return True if p is None else self.chart_active(p)
+
+    def chart_of(self, f):
+        best = None
+        for x in self.charts:
+            d = self.dkey(x)
+            if (d == "" or f.startswith(d + "/")) and (best is None or len(d) > len(self.dkey(best))):
+                best = x
+        return best
+
+    def is_chart_values(self, f):
+        c = self.chart_of(f)
+        d = f.rsplit("/", 1)[0] if "/" in f else ""
+        return c is not None and d == self.dkey(c) and re.match(r"(?i)^values.*\.(yaml|yml)$", f.rsplit("/", 1)[-1]) is not None
+
+    @staticmethod
+    def release_key(r):
+        return f"r:{r['file']}#{r['name']}#{r['chart']}"
+
+    def release_active(self, r):
+        if not self.on(self.release_key(r)):
+            return False
+        if r.get("local"):
+            c = next((x for x in self.charts if self.dkey(x) == r["local"]), None)
+            return self.chart_active(c) if c is not None else self.on("c:" + r["local"])
+        return True
+
+    def _rels_active(self, rels):
+        return any(self.release_active(r) for r in rels) if rels else True
+
+    def source_active(self, loc: str):
+        for where, file in self.inline:
+            if loc.startswith(where + ":"):
+                return self.on("i:" + where) and self._rels_active([r for r in self.releases if r["file"] == file])
+        f = loc.split(":", 1)[0]
+        if f in self.ext_values:
+            return self.on("v:" + f) and self._rels_active([r for r in self.releases if f in r["values"]])
+        c = self.chart_of(f)
+        if c is None:
+            return self.on("c:" + f)
+        if self.is_chart_values(f) and not self.on("v:" + f):
+            return False
+        return self.chart_active(c)
+
+    def origin_active(self, f: str, reasons) -> bool:
+        def one(reason):
+            if reason.startswith("chart file of "):
+                c = reason[len("chart file of "):]
+                return self.chart_active(c) and not (self.is_chart_values(f) and not self.on("v:" + f))
+            if reason.startswith("packaged subchart of "):
+                return self.chart_active(reason[len("packaged subchart of "):])
+            if reason.startswith("packaged chart"):
+                inside_ = [c for c in self.charts if c.startswith(f + "!")]
+                return any(self.chart_active(c) for c in inside_) if inside_ else True
+            if reason.startswith("values file referenced"):
+                return self.on("v:" + f) and self._rels_active([r for r in self.releases if f in r["values"]])
+            if reason.startswith("deployment reference"):
+                return self._rels_active([r for r in self.releases if r["file"] == f])
+            if " @ " in reason:            # .Files / literal reference: belongs to the chart of the referencing file
+                src = reason.rsplit(" @ ", 1)[1].rsplit(":", 1)[0]
+                return self.chart_active(self.chart_of(src))
+            return True
+        return any(one(r) for r in reasons)
+
+
+# --------------------------------------------------------------------------- #
+# --prod-code: deployed images -> build modules -> production sources only
+# --------------------------------------------------------------------------- #
+WORKLOAD_KINDS = re.compile(r"^kind:\s*(Deployment|StatefulSet|DaemonSet|Job|CronJob|Pod|ReplicaSet)\s*$", re.M)
+IMAGE_LINE = re.compile(r"^[ \t]*-?[ \t]*image:[ \t]*[\"']?((?:\$\{[^}\s]*\}|[^\s\"'{}#$])+)", re.M)
+TEST_TOKENS = {"test", "tests", "testing", "e2e", "it", "testsupport", "testdata", "fixtures", "examples", "example", "samples", "sample"}
+
+
+def testlike_path(parts) -> bool:
+    """True if any directory name looks like test/example code (e.g. foo-test-support, integration-tests)."""
+    for part in parts:
+        if TEST_DIR.match(part) or tokens(part) & TEST_TOKENS:
+            return True
+    return False
+IMAGE_META_KEYS = {"registry", "tag", "digest", "pullpolicy", "pullsecret", "pullsecrets",
+                   "imagepullpolicy", "imagepullsecrets", "sha", "version"}
+
+# Source directories directly under src/ that hold test code
+TEST_SRC_DIR = re.compile(r"(?i)^(test|tests|it|e2e|jmh|testfixtures|test[-_]?fixtures|"
+                          r"integration[-_]?tests?|integrationtest|functional[-_]?tests?|.*test)$")
+# Directories anywhere that hold test code (generic projects, also inside src/main)
+TEST_DIR = re.compile(r"(?i)^(test|tests|__tests__|__mocks__|testdata|test[-_]?data|testing|"
+                      r"spec|specs|e2e|it|cypress|playwright|integration[-_]?tests?)$")
+JVM_TEST_FILE = re.compile(r".*(Test|Tests|IT|TestCase)\.(java|kt|groovy|scala)$")
+TEST_FILE = re.compile(
+    r"(?i)(^test_.*\.py$|.*_tests?\.py$|^conftest\.py$|.*_test\.go$|"
+    r".*\.(test|spec)\.[cm]?[jt]sx?$|"
+    r"^(pytest\.ini|tox\.ini|jest\.config\..*|karma\.conf\..*|\.mocharc.*|vitest\.config\..*|"
+    r"cypress\.config\..*|playwright\.config\..*|\.coveragerc)$)"
+)
+NOISE_DIRS = SKIP_DIRS | {"dist", "__pycache__", ".pytest_cache", ".mypy_cache", ".tox", "coverage", ".nyc_output"}
+TESTLIKE_NAME = re.compile(r"(?i)(loadgen|load-?test|e2e|mock|test|benchmark|bench)")
+BUILD_FILES = {"pom.xml", "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts",
+               "package.json", "go.mod", "go.sum", "pyproject.toml", "setup.py", "setup.cfg",
+               "requirements.txt", "Pipfile", "poetry.lock", "package-lock.json", "yarn.lock",
+               "pnpm-lock.yaml", "Cargo.toml", "Cargo.lock", "Gemfile", "composer.json", "*.csproj"}
+
+
+def image_basename(ref: str) -> str:
+    ref = re.sub(r"\$\{[^}]*\}/?|\$\([^)]*\)/?", "", ref).split("@")[0]
+    last = ref.rstrip("/").split("/")[-1]
+    return last.split(":")[0].lower()
+
+
+def images_from_values(values, where: str, acc: dict):
+    """Find image names in a values tree: image: x, image: {repository: x}, image.master: x ..."""
+    def walk(node, path):
+        if isinstance(node, dict):
+            for k, v in node.items():
+                walk(v, path + [str(k)])
+        elif isinstance(node, list):
+            for i, v in enumerate(node):
+                walk(v, path + [str(i)])
+        elif isinstance(node, str) and path:
+            key = path[-1].lower()
+            if any(p.lower() in ("test", "tests") for p in path):
+                return
+            in_image = any("image" in p.lower() for p in path)
+            if key in IMAGE_META_KEYS or not in_image or not node.strip():
+                return
+            if key not in ("repository", "image", "name") and not any(p.lower() == "image" or p.lower().endswith("image") for p in path[-2:]):
+                return
+            if re.fullmatch(r"[A-Za-z0-9._/${}:@-]+", node) and not re.fullmatch(r"[0-9.]+|latest|always|ifnotpresent|never", node, re.I):
+                acc.setdefault(node, set()).add(f"{where}:{'.'.join(path)}")
+    walk(values, [])
+
+
+def collect_images(charts: list[Path], repo: Path, rel, use_manifests: bool, skip: set[Path]) -> dict:
+    acc: dict[str, set[str]] = {}
+    for chart in charts:
+        for vf in sorted(chart.glob("values*.y*ml")):
+            data = load_yaml(vf)
+            if isinstance(data, dict):
+                images_from_values(data, rel(vf), acc)
+        for t in sorted((chart / "templates").rglob("*.y*ml")) if (chart / "templates").is_dir() else []:
+            if {"tests", "test"} & set(t.relative_to(chart).parts):
+                continue
+            text = blank_actions(t.read_text(encoding="utf-8", errors="replace"))
+            for m in IMAGE_LINE.finditer(text):
+                acc.setdefault(m.group(1), set()).add(f"{rel(t)}:{text.count(chr(10), 0, m.start()) + 1}")
+    if use_manifests:
+        chart_dirs = set(charts)
+        for f in walk_files(repo, skip):
+            if f.suffix not in (".yaml", ".yml") or testlike_path(f.relative_to(repo).parts[:-1]):
+                continue
+            if any(inside(f.resolve(), c) for c in chart_dirs):
+                continue
+            try:
+                text = f.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            if not WORKLOAD_KINDS.search(text):
+                continue
+            for m in IMAGE_LINE.finditer(text):
+                acc.setdefault(m.group(1), set()).add(f"{rel(f)}:{text.count(chr(10), 0, m.start()) + 1}")
+    return acc
+
+
+class Unit:
+    def __init__(self, name: str, path: Path, kind: str):
+        self.name, self.path, self.kind = name, path, kind
+        self.group = ""
+        self.packaging = "jar"
+        self.modules: list[Path] = []
+        self.deps: list[tuple[str, str]] = []  # (group, artifact) or ("", gradle-path)
+        self.parent: tuple[str, str] | None = None
+        self.aliases: set[str] = {name.lower()}
+
+
+def _xml_child(el, tag):
+    for c in el:
+        if c.tag.split("}")[-1] == tag:
+            return c
+    return None
+
+
+def _xml_text(el, tag):
+    c = _xml_child(el, tag) if el is not None else None
+    return (c.text or "").strip() if c is not None and c.text else ""
+
+
+def index_units(repo: Path, skip: set[Path]) -> dict[Path, Unit]:
+    units: dict[Path, Unit] = {}
+    gradle_settings = []
+    for f in walk_files(repo, skip):
+        if any(TEST_DIR.match(p) for p in f.relative_to(repo).parts[:-1]):
+            continue
+        d = f.parent.resolve()
+        if f.name == "pom.xml":
+            try:
+                root = ET.parse(f).getroot()
+            except ET.ParseError:
+                continue
+            aid = _xml_text(root, "artifactId")
+            if not aid:
+                continue
+            u = Unit(aid, d, "maven")
+            par = _xml_child(root, "parent")
+            u.group = _xml_text(root, "groupId") or _xml_text(par, "groupId")
+            u.packaging = _xml_text(root, "packaging") or "jar"
+            if par is not None:
+                u.parent = (_xml_text(par, "groupId"), _xml_text(par, "artifactId"))
+            mods = _xml_child(root, "modules")
+            for m in (mods if mods is not None else []):
+                if m.text:
+                    u.modules.append((d / m.text.strip()).resolve())
+            for section in ("dependencies", "dependencyManagement"):
+                sec = _xml_child(root, section)
+                if section == "dependencyManagement" and sec is not None:
+                    sec = _xml_child(sec, "dependencies")
+                for dep in (sec if sec is not None else []):
+                    scope = _xml_text(dep, "scope") or "compile"
+                    if scope == "test" or _xml_text(dep, "classifier") in ("tests", "test-jar") \
+                            or _xml_text(dep, "type") == "test-jar":
+                        continue
+                    if section == "dependencyManagement" and scope != "import":
+                        continue
+                    u.deps.append((_xml_text(dep, "groupId"), _xml_text(dep, "artifactId")))
+            # image names declared in the pom (jib / docker plugins)
+            raw = f.read_text(encoding="utf-8", errors="replace")
+            for m in re.finditer(r"<(?:image|imageName|name)>([^<]+)</(?:image|imageName|name)>", raw):
+                val = m.group(1).replace("${project.artifactId}", aid)
+                if "/" in val or ":" in val or "${" in m.group(1):
+                    u.aliases.add(image_basename(val))
+            units[d] = u
+        elif f.name in ("settings.gradle", "settings.gradle.kts"):
+            gradle_settings.append(f)
+    # Gradle projects
+    for s in gradle_settings:
+        base = s.parent.resolve()
+        text = s.read_text(encoding="utf-8", errors="replace")
+        for inc in re.findall(r"include\s*\(?\s*((?:[\"'][^\"']+[\"']\s*,?\s*)+)", text):
+            for p in re.findall(r"[\"']:?([^\"']+)[\"']", inc):
+                d = (base / p.replace(":", "/")).resolve()
+                if d.is_dir() and d not in units:
+                    units[d] = Unit(p.split(":")[-1], d, "gradle")
+        if base not in units:
+            units[base] = Unit(base.name, base, "gradle")
+    for d, u in units.items():
+        if u.kind != "gradle":
+            continue
+        for bf in ("build.gradle", "build.gradle.kts"):
+            if (d / bf).is_file():
+                t = (d / bf).read_text(encoding="utf-8", errors="replace")
+                for conf, p in re.findall(r"(\w+)\s*\(?\s*project\(\s*(?:path\s*:\s*)?[\"']:?([^\"']+)[\"']", t):
+                    if "test" not in conf.lower():
+                        u.deps.append(("", p))
+    # Generic units: Dockerfile / language build file without Maven/Gradle
+    for f in walk_files(repo, skip):
+        d = f.parent.resolve()
+        if d in units or any(TEST_DIR.match(p) for p in f.relative_to(repo).parts[:-1]):
+            continue
+        if f.name.lower().startswith("dockerfile") or f.name in ("package.json", "go.mod", "pyproject.toml",
+                                                                 "setup.py", "requirements.txt", "Cargo.toml"):
+            units[d] = Unit(d.name, d, "generic")
+    return units
+
+
+def skaffold_map(repo: Path, skip: set[Path]) -> dict[str, Path]:
+    out = {}
+    if yaml is None:
+        return out
+    for f in walk_files(repo, skip):
+        if not fnmatch.fnmatch(f.name, "skaffold*.y*ml"):
+            continue
+        try:
+            docs = list(yaml.safe_load_all(f.read_text(encoding="utf-8", errors="replace")))
+        except Exception:
+            continue
+        for doc in docs:
+            build = (doc or {}).get("build") if isinstance(doc, dict) else None
+            for art in (build or {}).get("artifacts") or []:
+                if isinstance(art, dict) and art.get("image"):
+                    ctx = (f.parent / str(art.get("context", "."))).resolve()
+                    jib = art.get("jib") if isinstance(art.get("jib"), dict) else {}
+                    if jib.get("project"):
+                        proj = str(jib["project"]).lstrip(":").replace(":", "/")
+                        if (ctx / proj).is_dir():
+                            ctx = (ctx / proj).resolve()
+                    if inside(ctx, repo):
+                        out[image_basename(str(art["image"]))] = ctx
+    return out
+
+
+def tokens(name: str) -> set[str]:
+    return {t for t in re.split(r"[^a-z0-9]+", name.lower()) if t}
+
+
+def match_image(base: str, units: dict[Path, Unit], skaffold: dict[str, Path]):
+    if base in skaffold:
+        ctx = skaffold[base]
+        return (units.get(ctx) or Unit(ctx.name, ctx, "generic")), "skaffold"
+    exact = [u for u in units.values() if base in u.aliases]
+    if exact:
+        rank = {"maven": 0, "gradle": 1, "generic": 2}
+        return sorted(exact, key=lambda u: (rank[u.kind], len(u.path.parts)))[0], "name"
+    strip = re.compile(r"-(server|service|svc|app)$")
+    for u in units.values():
+        if any(strip.sub("", a) == strip.sub("", base) for a in u.aliases):
+            return u, "name (suffix)"
+    bt = tokens(base)
+    scored = []
+    for u in units.values():
+        if u.packaging == "pom":
+            continue
+        ut = tokens(u.name)
+        if ut and bt:
+            j = len(bt & ut) / len(bt | ut)
+            scored.append((j, u))
+    scored.sort(key=lambda x: -x[0])
+    if scored and scored[0][0] >= 0.6 and (len(scored) == 1 or scored[0][0] > scored[1][0]):
+        return scored[0][1], f"fuzzy ({scored[0][0]:.2f})"
+    return None, None
+
+
+def unit_closure(start: list[Unit], units: dict[Path, Unit], excluded: set | None = None) -> tuple[dict[Path, str], set[Path]]:
+    """Return (units with reason, parent-pom-only dirs)."""
+    excluded = excluded or set()
+    by_ga = {}
+    by_gradle = {}
+    for u in units.values():
+        if u.kind == "maven":
+            by_ga[(u.group, u.name)] = u
+            by_ga.setdefault(("", u.name), u)
+        elif u.kind == "gradle":
+            by_gradle[u.name] = u
+            by_gradle[u.path.name] = u
+    chosen: dict[Path, str] = {}
+    parents: set[Path] = set()
+    queue = [(u, "deployed image") for u in start]
+    while queue:
+        u, why = queue.pop(0)
+        if u.path in chosen or u.path in excluded:
+            continue
+        chosen[u.path] = why
+        if u.kind == "maven":
+            if u.packaging == "pom":
+                for m in u.modules:
+                    if m in units:
+                        queue.append((units[m], f"module of {u.name}"))
+            for g, a in u.deps:
+                dep = by_ga.get((g, a)) or by_ga.get(("", a))
+                if dep:
+                    if dep.packaging == "pom" and not dep.modules:
+                        parents.add(dep.path)   # BOM: pom only
+                    else:
+                        queue.append((dep, f"dependency of {u.name}"))
+            p = u.parent
+            while p:
+                pu = by_ga.get(p) or by_ga.get(("", p[1]))
+                if not pu or pu.path in parents:
+                    break
+                parents.add(pu.path)
+                p = pu.parent
+        elif u.kind == "gradle":
+            for _, gp in u.deps:
+                dep = by_gradle.get(gp.split(":")[-1])
+                if dep:
+                    queue.append((dep, f"dependency of {u.name}"))
+    parents -= set(chosen)
+    return chosen, parents
+
+
+def prod_files(unit: Unit, units: dict[Path, Unit], stats: dict) -> list[Path]:
+    """Production files of one unit; child units are not entered."""
+    files = []
+    d = unit.path
+    child_units = {p for p in units if p != d and inside(p, d)}
+
+    def is_build_or_docker(name):
+        return name.lower().startswith("dockerfile") or name.endswith(".dockerfile") or \
+            any(fnmatch.fnmatch(name, b) for b in BUILD_FILES)
+
+    standard = (d / "src" / "main").is_dir()
+    if unit.kind in ("maven", "gradle") and standard:
+        for f in sorted(d.iterdir()):
+            if f.is_file() and (is_build_or_docker(f.name) or f.name in ("lombok.config",)):
+                files.append(f)
+        src = d / "src"
+        if src.is_dir():
+            for sub in sorted(src.iterdir()):
+                if sub.is_dir() and TEST_SRC_DIR.match(sub.name):
+                    stats["test_dirs"].append(sub)
+                    continue
+                roots = [sub] if sub.is_dir() else []
+                if sub.is_file():
+                    files.append(sub)
+                for r in roots:
+                    for dirpath, dirnames, filenames in os.walk(r):
+                        dp = Path(dirpath)
+                        keep = []
+                        for x in dirnames:
+                            if x in NOISE_DIRS or skip_abs(dp / x) or (dp / x).resolve() in child_units:
+                                continue
+                            keep.append(x)
+                        dirnames[:] = keep
+                        for fn in filenames:
+                            if TEST_FILE.match(fn):
+                                stats["test_files"] += 1
+                                continue
+                            files.append(dp / fn)
+        return files
+    # generic
+    for dirpath, dirnames, filenames in os.walk(d):
+        dp = Path(dirpath)
+        keep = []
+        for x in dirnames:
+            if x in NOISE_DIRS or x.startswith(".") or skip_abs(dp / x) or (dp / x).resolve() in child_units:
+                continue
+            if TEST_DIR.match(x):
+                stats["test_dirs"].append(dp / x)
+                continue
+            keep.append(x)
+        dirnames[:] = keep
+        for fn in filenames:
+            # JVM *Test.java names only count as tests outside a src/main layout
+            if TEST_FILE.match(fn) or (unit.kind == "generic" and JVM_TEST_FILE.match(fn)):
+                stats["test_files"] += 1
+                continue
+            files.append(dp / fn)
+    return files
+
+
+def is_chart_test(path: Path) -> bool:
+    if ("tests" in path.parts or "test" in path.parts) and "templates" in path.parts:
+        return True
+    if path.suffix in (".yaml", ".yml", ".tpl"):
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return False
+        return bool(re.search(r"helm\.sh/hook[\"']?\s*:\s*[\"']?[^\n]*\btest\b", text))
+    return False
+
+
+def run_prod_code(repo: Path, out: Path, charts: list[Path], rel, args, skip: set[Path], extra: dict | None = None,
+                  sel: "HelmSelection | None" = None, image_map: dict | None = None) -> dict:
+    use_manifests = args.manifests or not charts
+    images = collect_images(charts, repo, rel, use_manifests, skip)
+    for ref, locs in (extra or {}).items():
+        images.setdefault(ref, set()).update(locs)
+    units = index_units(repo, skip)
+    skaf = skaffold_map(repo, skip)
+
+    matched, external, start = [], [], []
+    seen_pairs = {}
+    image_map = image_map or {}
+    for ref in sorted(images):
+        base = image_basename(ref)
+        if not base:
+            continue
+        unit, how = match_image(base, units, skaf)
+        if unit:
+            units.setdefault(unit.path, unit)
+        if base in image_map:                       # manual mapping from the browser ("Module (code to load)")
+            target = image_map[base]
+            if target == "-":
+                unit, how = None, None
+            else:
+                by_rel = {("" if rel(u.path) == "." else rel(u.path)): u for u in units.values()}
+                if target in by_rel:
+                    unit, how = by_rel[target], "manual"
+        if unit:
+            if (base, unit.path) in seen_pairs:
+                seen_pairs[(base, unit.path)]["variants"].append(ref)
+                continue
+            entry = {"image": ref, "unit": rel(unit.path), "kind": unit.kind, "match": how,
+                            "found_at": sorted(images[ref])[:3],
+                            "testlike": bool(TESTLIKE_NAME.search(base)), "variants": []}
+            seen_pairs[(base, unit.path)] = entry
+            matched.append(entry)
+            if unit not in start:
+                start.append(unit)
+        else:
+            external.append({"image": ref, "found_at": sorted(images[ref])[:3]})
+
+    if sel is not None:
+        relp = lambda u: "" if rel(u.path) == "." else rel(u.path)
+        excluded = {p for p, u in units.items() if not sel.on("m:" + relp(u))}
+        active_start = []
+        for m in matched:
+            u = next(x for x in units.values() if rel(x.path) == m["unit"]) if m["unit"] else None
+            if u is None:
+                continue
+            key = f"img:{image_basename(m['image'])}|{relp(u)}"
+            locs = set()
+            for r_ in [m["image"]] + m["variants"]:
+                locs |= images.get(r_, set())
+            m["active"] = sel.on(key) and any(sel.source_active(l) for l in locs)
+            if m["active"] and u.path not in excluded and u not in active_start:
+                active_start.append(u)
+        start = active_start
+        chosen, parents = unit_closure(start, units, excluded)
+        parents -= excluded
+    else:
+        chosen, parents = unit_closure(start, units)
+    stats = {"test_dirs": [], "test_files": 0}
+    to_copy: dict[Path, str] = {}
+    for path, why in chosen.items():
+        for f in prod_files(units[path], units, stats):
+            to_copy.setdefault(f, f"{rel(path)} ({why})")
+    for p in parents:
+        for bf in ("pom.xml",):
+            if (p / bf).is_file():
+                to_copy.setdefault(p / bf, f"{rel(p)} (parent/BOM pom)")
+    # reasons in the browser's wording (used by --baseline)
+    PROD_REASONS.clear()
+    rp = lambda x: "(root)" if rel(x) == "." else rel(x)
+    for path, why in chosen.items():
+        w = "deployed" if why == "deployed image" else ("sub" + why if why.startswith("module of ") else why)
+        for f in prod_files(units[path], units, {"test_dirs": [], "test_files": 0}):
+            PROD_REASONS.setdefault(rel(f), f"{rp(path)} – {w}")
+    for p in parents:
+        if (p / "pom.xml").is_file():
+            PROD_REASONS.setdefault(rel(p / "pom.xml"), f"{rp(p)} – parent/BOM POM")
+
+    n = 0
+    for f in sorted(to_copy, key=rel):
+        rf = f.resolve()
+        if not rf.is_file() or not inside(rf, repo):
+            continue
+        dest = (out / rel(f)).resolve()
+        if not inside(dest, out):
+            continue
+        if not args.dry_run:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(rf, dest)
+        n += 1
+
+    print(f"\n=== Production code ({'dry run' if args.dry_run else 'copied'}) ===")
+    print(f"Images: {len(images)} references  ->  {len(matched)} built from this repository, {len(external)} external")
+    for m in matched:
+        flag = "  [test-like name, check]" if m["testlike"] else ""
+        more = f" (+{len(m['variants'])} tag/digest variants)" if m["variants"] else ""
+        print(f"  = {image_basename(m['image'])} -> {m['unit']} [{m['kind']}, {m['match']}]{more}{flag}")
+    for e in external:
+        print(f"  ~ {e['image']}  (no source in repository)")
+    print(f"Modules: {len(chosen)} ({len(start)} deployed + {len(chosen) - len(start)} internal dependencies), "
+          f"{len(parents)} parent/BOM poms")
+    print(f"Files: {n}  |  excluded test dirs: {len(stats['test_dirs'])}, test files: {stats['test_files']}")
+    if not matched:
+        print("Hint: no deployed image could be mapped to a module; use --report to see the image list.")
+    return {
+        "images_built_here": matched,
+        "images_external": external,
+        "modules": {rel(p): w for p, w in sorted(chosen.items(), key=lambda x: rel(x[0]))},
+        "parent_poms": sorted(rel(p) for p in parents),
+        "files": n,
+        "excluded_test_dirs": sorted(rel(p) for p in stats["test_dirs"]),
+        "excluded_test_files": stats["test_files"],
+        "_files": sorted(rel(f) for f in to_copy if f.resolve().is_file() and inside(f.resolve(), repo)),
+    }
+
+
+# --------------------------------------------------------------------------- #
+# --drop-test: remove *test* files / folders from the OUTPUT folder only
+# --------------------------------------------------------------------------- #
+TEST_TOKEN_WORDS = {"test", "tests", "testing", "testcase", "testcases", "testdata", "testsuite", "testsuites",
+                    "testutil", "testutils", "testfixture", "testfixtures", "testhelper", "testhelpers",
+                    "testsupport", "unittest", "unittests", "pytest", "itest", "itests"}
+PROD_TOKEN_WORDS = {"prod", "production"}
+
+
+def name_tokens(name: str) -> list[str]:
+    """Split a file/folder name into lower-case words: camelCase, snake_case, kebab-case, dots."""
+    return [t.lower() for t in re.findall(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|[0-9]+", name)]
+
+
+def name_is_test(name: str, match: str, term: str = "test") -> bool:
+    if match == "substring":
+        return term.lower() in name.lower()
+    words = TEST_TOKEN_WORDS if term.lower() == "test" else {term.lower()}
+    return any(t in words for t in name_tokens(name))
+
+
+def name_is_prod(name: str) -> bool:
+    return any(t in PROD_TOKEN_WORDS for t in name_tokens(name))
+
+
+# ---- rule engine (identical in only-prod-files.html) ------------------------
+RULE_MATCH_DE = {"word": "Word", "substring": "Substring", "glob": "Glob", "regex": "Regex"}
+RULE_SCOPE_DE = {"files": "Files", "dirs": "Folders", "both": "Files + folders", "path": "Path (file)"}
+RULE_ACTION_DE = {"delete": "delete", "flatten": "dissolve folder", "keep": "keep"}
+RULE_AREA_DE = {"all": "everywhere", "charts": "only in Helm charts", "outside": "outside Helm charts"}
+HELM_RULE = "Helm filter: not deployed"
+SPECIAL_WORDS = {"test": TEST_TOKEN_WORDS, "prod": PROD_TOKEN_WORDS}
+
+
+def rule_label(i: int, r: dict) -> str:
+    area = r.get("area") or "all"
+    return (f'#{i + 1} "{r.get("term", "")}" · {RULE_MATCH_DE.get(r.get("match"), r.get("match"))} · '
+            f'{RULE_SCOPE_DE.get(r.get("scope"), r.get("scope"))} · {RULE_ACTION_DE.get(r.get("action"), r.get("action"))}'
+            + ("" if area == "all" else f' · {RULE_AREA_DE.get(area, area)}'))
+
+
+def glob_regex(pat: str):
+    out, i = [], 0
+    while i < len(pat):
+        if pat.startswith("**/", i):
+            out.append("(?:.*/)?"); i += 3
+        elif pat.startswith("**", i):
+            out.append(".*"); i += 2
+        elif pat[i] == "*":
+            out.append("[^/]*"); i += 1
+        elif pat[i] == "?":
+            out.append("[^/]"); i += 1
+        else:
+            out.append(re.escape(pat[i])); i += 1
+    return re.compile("^" + "".join(out) + "$", re.I)
+
+
+def compile_rule(r: dict):
+    """Return a match function or raise ValueError."""
+    term = str(r.get("term", "")).strip()
+    if not term:
+        raise ValueError("empty search term")
+    m = r.get("match", "word")
+    if m == "word":
+        tt = name_tokens(term)
+        if not tt:
+            raise ValueError("term contains no word")
+        if len(tt) == 1:
+            words = SPECIAL_WORDS.get(tt[0], {tt[0], tt[0] + "s"})
+            return lambda s: any(t in words for t in name_tokens(s))
+        n = len(tt)
+        return lambda s: (lambda toks: any(toks[k:k + n] == tt for k in range(len(toks) - n + 1)))(name_tokens(s))
+    if m == "substring":
+        low = term.lower()
+        return lambda s: low in s.lower()
+    if m == "glob":
+        rx = glob_regex(term)
+        return lambda s: bool(rx.match(s))
+    if m == "regex":
+        try:
+            rx = re.compile(term, re.I)
+        except re.error as e:
+            raise ValueError(f"Regex: {e}")
+        return lambda s: bool(rx.search(s))
+    raise ValueError(f"unknown match type {m}")
+
+
+def rules_plan(files: list[str], dirs: list[str], rules: list[dict], overrides: dict | None = None,
+               prod_map: set | None = None) -> dict:
+    """Decide for every file: keep | delete | move | rule-keep. Paths are relative, '/'-separated.
+    overrides: manual decisions with top priority - {"a/b.txt": "keep"|"delete", "a/dir/": "keep"}."""
+    overrides = overrides or {}
+    compiled, errors = [], []
+    for i, r in enumerate(rules):
+        if not r.get("enabled", True):
+            continue
+        try:
+            compiled.append({"i": i, "fn": compile_rule(r), "scope": r.get("scope", "files"),
+                             "action": r.get("action", "delete"), "label": rule_label(i, r), "area": r.get("area") or "all"})
+        except ValueError as e:
+            errors.append({"rule": rule_label(i, r), "error": str(e)})
+    dir_rules = [c for c in compiled if c["scope"] in ("dirs", "both")]
+    file_rules = [c for c in compiled if c["scope"] in ("files", "both", "path") and c["action"] in ("delete", "keep")]
+
+    def base(p): return p.rsplit("/", 1)[-1]
+    def parent(p): return p.rsplit("/", 1)[0] if "/" in p else ""
+    def join(a, b): return f"{a}/{b}" if a else b
+
+    chart_dirs = sorted({parent(f) for f in files if base(f) == "Chart.yaml"})
+
+    def in_chart(p):
+        return any(d == "" or p.startswith(d + "/") for d in chart_dirs)
+
+    def area_ok(c, p):
+        return c["area"] == "all" or (c["area"] == "charts") == in_chart(p)
+
+    def dir_decision(name, path):
+        dele = None
+        for c in dir_rules:
+            if area_ok(c, path) and c["fn"](name):
+                if c["action"] == "keep":
+                    return ("protect", c)
+                if dele is None:
+                    dele = (c["action"], c)
+        return dele
+
+    memo: dict[str, dict | None] = {}
+
+    def anc(d):
+        if not d:
+            return None
+        if d in memo:
+            return memo[d]
+        info = anc(parent(d))
+        if info is None:
+            dd = dir_decision(base(d), d)
+            info = {"kind": dd[0], "dir": d, "rule": dd[1]["label"]} if dd else None
+        memo[d] = info
+        return info
+
+    def file_match(name, path):
+        keep = dele = None
+        for c in file_rules:
+            if area_ok(c, path) and c["fn"](path if c["scope"] == "path" else name):
+                if c["action"] == "keep" and keep is None:
+                    keep = c["label"]
+                elif c["action"] == "delete" and dele is None:
+                    dele = c["label"]
+        return keep, dele
+
+    all_dirs = set(dirs)
+    for f in files:
+        d = parent(f)
+        while d:
+            all_dirs.add(d); d = parent(d)
+    deleted = {}
+    for d in sorted(all_dirs):
+        info = anc(d)
+        if info and info["kind"] in ("delete", "flatten"):
+            deleted[info["dir"]] = info
+    def manual_of(f):
+        if overrides.get(f) in ("keep", "delete"):
+            return overrides[f]
+        d = parent(f)
+        while d:
+            if overrides.get(d + "/") == "keep":
+                return "keep"
+            d = parent(d)
+        return None
+
+    taken = {f for f in files if manual_of(f) == "keep" or not ((anc(parent(f)) or {}).get("kind") in ("delete", "flatten"))}
+    partial = set()
+
+    def free(p):
+        if p not in taken:
+            taken.add(p); return p
+        b, d = base(p), parent(p)
+        dot = b.rfind(".")
+        stem, ext = (b[:dot], b[dot:]) if dot > 0 else (b, "")
+        k = 1
+        while True:
+            c = join(d, f"{stem}~{k}{ext}")
+            if c not in taken:
+                taken.add(c); return c
+            k += 1
+
+    entries, counts = [], {d: 0 for d in deleted}
+    for f in sorted(files):
+        name, info = base(f), anc(parent(f))
+        keep, dele = file_match(name, f)
+        kind = info["kind"] if info else None
+        man = manual_of(f)
+        if man == "delete":
+            entries.append({"path": f, "action": "delete", "rule": "manual", "manual": True, "note": ""})
+            if kind in ("delete", "flatten"):
+                counts[info["dir"]] += 1
+            continue
+        if man == "keep":
+            entries.append({"path": f, "action": "keep", "rule": "manual", "manual": True,
+                            "note": "" if overrides.get(f) else "folder kept manually"})
+            if kind in ("delete", "flatten"):
+                partial.add(info["dir"])
+            continue
+        if prod_map is not None and f not in prod_map and kind != "protect":
+            if not keep:
+                entries.append({"path": f, "action": "delete", "rule": HELM_RULE, "helm": True, "note": "not part of any deployed module"})
+                if kind in ("delete", "flatten"):
+                    counts[info["dir"]] += 1
+                continue
+            if not kind:
+                entries.append({"path": f, "action": "rule-keep", "rule": keep, "note": "exception to the Helm filter"})
+                continue
+        if kind == "protect":
+            entries.append({"path": f, "action": "keep", "rule": info["rule"], "note": f"folder {info['dir']}/ protected"})
+        elif kind == "delete":
+            if keep:
+                entries.append({"path": f, "action": "rule-keep", "to": free(join(parent(info["dir"]), name)),
+                                "rule": keep, "note": f"rescued from deleted folder {info['dir']}/"})
+            else:
+                entries.append({"path": f, "action": "delete", "rule": info["rule"], "note": f"in folder {info['dir']}/"})
+                counts[info["dir"]] += 1
+        elif kind == "flatten":
+            to = free(join(parent(info["dir"]), name))
+            if keep:
+                entries.append({"path": f, "action": "rule-keep", "to": to, "rule": keep, "note": f"from {info['dir']}/"})
+            elif dele:
+                entries.append({"path": f, "action": "delete", "rule": dele, "note": f"after dissolving {info['dir']}/"})
+                counts[info["dir"]] += 1
+            else:
+                entries.append({"path": f, "action": "move", "to": to, "rule": info["rule"], "note": f"from {info['dir']}/"})
+        elif keep and dele:
+            entries.append({"path": f, "action": "rule-keep", "rule": keep, "note": f"exception to {dele}"})
+        elif dele:
+            entries.append({"path": f, "action": "delete", "rule": dele, "note": ""})
+        else:
+            entries.append({"path": f, "action": "keep", "rule": None, "note": ""})
+    deleted_dirs = [{"dir": d, "files": counts[d], "rule": deleted[d]["rule"], "kind": deleted[d]["kind"]}
+                    for d in sorted(deleted) if d not in partial]
+    remaining = [{"from": e["path"], "to": e.get("to") or e["path"]} for e in entries if e["action"] != "delete"]
+    src_main = [e["path"] for e in entries if e["action"] == "delete" and not e.get("manual") and not e.get("helm")
+                and "/src/main/" in "/" + e["path"]]
+    return {"entries": entries, "deleted_dirs": deleted_dirs, "remaining": remaining, "src_main": src_main, "errors": errors,
+            "partial_dirs": sorted(partial)}
+
+
+def legacy_rules(modes: set[str], match: str, keep_prod: bool) -> list[dict]:
+    """Translate --drop-test / --test-match / --keep-prod into rules."""
+    m = "word" if match == "token" else "substring"
+    rules = []
+    if "dirs" in modes:
+        rules.append({"enabled": True, "term": "test", "match": m, "scope": "dirs", "action": "delete"})
+    if "dirs-keep-files" in modes:
+        rules.append({"enabled": True, "term": "test", "match": m, "scope": "dirs", "action": "flatten"})
+    if "files" in modes:
+        rules.append({"enabled": True, "term": "test", "match": m, "scope": "files", "action": "delete"})
+    if keep_prod:
+        rules.append({"enabled": True, "term": "prod", "match": "word", "scope": "files", "action": "keep"})
+    return rules
+
+
+def load_overrides(path: str) -> dict:
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    ov = data.get("overrides", {}) if isinstance(data, dict) else {}
+    return {k: v for k, v in ov.items() if v in ("keep", "delete")}
+
+
+def load_rules(path: str) -> list[dict]:
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    rules = data.get("rules", data) if isinstance(data, dict) else data
+    if not isinstance(rules, list):
+        raise SystemExit(f"error: {path} contains no rule list")
+    for r in rules:
+        if r.get("scope") not in RULE_SCOPE_DE or r.get("action") not in RULE_ACTION_DE or r.get("match") not in RULE_MATCH_DE \
+                or (r.get("area") or "all") not in RULE_AREA_DE:
+            raise SystemExit(f"error: invalid rule in {path}: {r}")
+    return rules
+
+
+def apply_rules(out: Path, rules: list[dict], dry_run: bool, overrides: dict | None = None) -> dict:
+    """Apply rules (and manual overrides) inside `out` only."""
+    out = out.resolve()
+    files, dirs = [], []
+    if out.is_dir():
+        for dirpath, dirnames, filenames in os.walk(out):
+            dp = Path(dirpath)
+            dirnames[:] = [d for d in dirnames if not (dp / d).is_symlink()]
+            for d in dirnames:
+                dirs.append((dp / d).relative_to(out).as_posix())
+            for fn in filenames:
+                files.append((dp / fn).relative_to(out).as_posix())
+    pl = rules_plan(files, dirs, rules, overrides)
+    if not dry_run:
+        for e in pl["entries"]:
+            if e.get("to") and e["to"] != e["path"]:
+                dst = out / e["to"]
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(out / e["path"]), str(dst))
+        for d in pl["deleted_dirs"]:
+            if (out / d["dir"]).is_dir():
+                shutil.rmtree(out / d["dir"])
+        for e in pl["entries"]:
+            if e["action"] == "delete" and (out / e["path"]).exists():
+                (out / e["path"]).unlink()
+        touched = set(pl["partial_dirs"])     # remove folders left empty by deletions / moves
+        for e in pl["entries"]:
+            if e["action"] == "delete" or (e.get("to") and e["to"] != e["path"]):
+                if "/" in e["path"]:
+                    touched.add(e["path"].rsplit("/", 1)[0])
+        for d in sorted(touched, key=lambda x: -x.count("/")):
+            for dirpath, _, _ in sorted(os.walk(out / d), key=lambda x: -len(x[0])):
+                try:
+                    os.rmdir(dirpath)
+                except OSError:
+                    pass
+            cur = d
+            while "/" in cur:
+                cur = cur.rsplit("/", 1)[0]
+                try:
+                    os.rmdir(out / cur)
+                except OSError:
+                    break
+    in_deleted = lambda p: any(p.startswith(d["dir"] + "/") for d in pl["deleted_dirs"])
+    return {
+        "rules": [rule_label(i, r) + ("" if r.get("enabled", True) else " (aus)") for i, r in enumerate(rules)],
+        "rule_errors": pl["errors"], "dry_run": dry_run,
+        "deleted_dirs": pl["deleted_dirs"],
+        "deleted_files": [e["path"] for e in pl["entries"] if e["action"] == "delete" and not in_deleted(e["path"])],
+        "moved_files": [{"from": e["path"], "to": e["to"], "rule": e["rule"]} for e in pl["entries"]
+                        if e.get("to") and e["to"] != e["path"]],
+        "kept_by_rule": [{"path": e["path"], "rule": e["rule"]} for e in pl["entries"] if e["action"] == "rule-keep"],
+        "in_src_main": pl["src_main"],
+        "manual": {k: v for k, v in (overrides or {}).items()},
+        "log": pl["entries"],
+    }
+
+
+def drop_test_names(out: Path, modes: set[str], match: str, keep_prod: bool, dry_run: bool) -> dict:
+    """Backward-compatible wrapper around the rule engine."""
+    return apply_rules(out, legacy_rules(modes, match, keep_prod), dry_run)
+
+
+def print_drop(res: dict) -> None:
+    verb = "would be" if res["dry_run"] else "were"
+    print("\n=== Rules applied to output ===")
+    for r in res["rules"]:
+        print(f"  {r}")
+    for e in res.get("rule_errors", []):
+        print(f"  ! {e['rule']}: {e['error']}")
+    n_del = sum(1 for e in res["log"] if e["action"] == "delete")
+    print(f"Folders: {len(res['deleted_dirs'])} {verb} removed  |  files deleted: {n_del}"
+          f"  |  moved: {len(res['moved_files'])}  |  kept by rule: {len(res['kept_by_rule'])}")
+    for d in res["deleted_dirs"][:15]:
+        print(f"  - {d['dir']}/  ({d['files']} files, {d['rule']})")
+    for f in res["deleted_files"][:25]:
+        print(f"  - {f}")
+    more = len(res["deleted_dirs"]) - 15 + len(res["deleted_files"]) - 25
+    if more > 0:
+        print(f"  ... {more} more (see report)")
+    if res.get("manual"):
+        print(f"  manual decisions: {len(res['manual'])} (from rule file)")
+    if res.get("in_src_main"):
+        print(f"  WARNING: {len(res['in_src_main'])} deleted files are under src/main and are probably "
+              f"production code (e.g. {res['in_src_main'][0]}). The build may break.")
+
+
+# --------------------------------------------------------------------------- #
+# HTML report (written by default)
+# --------------------------------------------------------------------------- #
+import html as _html
+from datetime import datetime, timezone
+
+SENSITIVE_PATH = re.compile(r"(?i)\.(keytab|jks|p12|pfx|pem|key|crt|cer|kdb|keystore|truststore)$|krb5\.conf$|"
+                            r"(secret|password|passwd|credential|token|private)")
+
+
+def _de_match(how: str) -> str:
+    how = str(how)
+    return {"name": "Name", "name (suffix)": "Name (without suffix)", "skaffold": "Skaffold"}.get(how, how)
+
+
+def _de(text: str) -> str:
+    """Analysis texts are shown as they are (English)."""
+    return str(text)
+
+
+def _e(v) -> str:
+    return _html.escape(str(v), quote=True)
+
+
+def _table(headers, rows, cls="", searchable=False, empty="No entries.") -> str:
+    if not rows:
+        return f'<p class="muted">{_e(empty)}</p>'
+    tid = f"t{abs(hash(tuple(headers))) % 10**8}{len(rows)}"
+    search = (f'<input class="filter" type="search" placeholder="Filter …" '
+              f'oninput="filterTable(this, \'{tid}\')">') if searchable else ""
+    head = "".join(f"<th>{_e(h)}</th>" for h in headers)
+    body = "".join("<tr>" + "".join(f"<td>{c}</td>" for c in r) + "</tr>" for r in rows)
+    return f'{search}<div class="tw"><table id="{tid}" class="{cls}"><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table></div>'
+
+
+def _badge(text, kind="neutral") -> str:
+    return f'<span class="badge {kind}">{_e(text)}</span>'
+
+
+def _code(v) -> str:
+    return f"<code>{_e(v)}</code>"
+
+
+def _locs(locs, n=3) -> str:
+    locs = list(locs)
+    more = f' <span class="muted">+{len(locs) - n}</span>' if len(locs) > n else ""
+    return "<br>".join(_code(x) for x in locs[:n]) + more
+
+
+def render_html(r: dict) -> str:
+    prod = r.get("prod_code") or {}
+    fs = r.get("filesystem_paths", {})
+    urls = r.get("url_paths", {})
+    copied = r.get("copied", [])
+    referenced = [c for c in copied if not any(x.startswith(("chart file", "packaged")) for x in c["reasons"])]
+    built = prod.get("images_built_here", [])
+    ext = prod.get("images_external", [])
+
+    # findings that need attention
+    notes = []
+    for m in r.get("missing", []):
+        notes.append(("warn", "Referenced file missing in the repository",
+                      f"{_code(m['reference'])} via {_code(_de(m['via']))} in {_code(m['at'])}"
+                      + (f"<br><span class='muted'>{_e(_de(m['note']))}</span>" if m.get("note") else "")))
+    for d in r.get("dynamic", []):
+        notes.append(("warn", "Dynamic .Files reference, check manually", f"{_code(d['at'])}: {_code(d['call'])}"
+                      + (f"<br><span class='muted'>{_e(_de(d['note']))}</span>" if d.get("note") else "")))
+    for m in built:
+        if str(m.get("match", "")).startswith("fuzzy"):
+            notes.append(("warn", "Fuzzy image mapping, please confirm",
+                          f"{_code(m['image'])} → {_code(m['unit'])} ({_e(_de_match(m['match']))})"))
+        if m.get("testlike"):
+            notes.append(("info", "Deployed image with a test-like name",
+                          f"{_code(m['image'])} → {_code(m['unit'])}"))
+    for p, locs in fs.items():
+        if SENSITIVE_PATH.search(p):
+            notes.append(("crit", "Sensitive path in the container (key/certificate/Kerberos)",
+                          f"{_code(p)} in {_code(locs[0])}"))
+    for x in (r.get("test_names_removed") or {}).get("in_src_main", []):
+        notes.append(("crit", "Deleted because of 'test' in the name, but located under src/main (probably production code)", _code(x)))
+    for g in r.get("generators", []):
+        notes.append(("info", "Chart is generated during the build", f"{_e(g['type'])}: {_code(g['file'])}"))
+    order = {"crit": 0, "warn": 1, "info": 2}
+    notes.sort(key=lambda n: order[n[0]])
+    label = {"crit": "High", "warn": "Review", "info": "Info"}
+    notes_html = _table(["Level", "Note", "Details"],
+                        [[_badge(label[k], k), _e(t), d] for k, t, d in notes],
+                        empty="No findings.")
+
+    tiles = [
+        ("Charts", len(r.get("charts", []))),
+        ("Chart/reference files", len(copied)),
+        ("Filesystem paths", len(fs)),
+        ("URL paths", len(urls)),
+    ]
+    if prod:
+        tiles += [
+            ("Own images", len(built)),
+            ("External images", len(ext)),
+            ("Modules (prod code)", len(prod.get("modules", {}))),
+            ("Prod files", prod.get("files", 0)),
+            ("Excluded test folders", len(prod.get("excluded_test_dirs", []))),
+        ]
+    tiles_html = "".join(f'<div class="tile"><div class="num">{_e(v)}</div><div class="lbl">{_e(k)}</div></div>'
+                         for k, v in tiles)
+
+    sections = []
+
+    def sec(title, body, count=None, open_=True, sid=""):
+        c = f' <span class="count">{count}</span>' if count is not None else ""
+        sections.append(f'<details id="{sid}" {"open" if open_ else ""}><summary><h2>{_e(title)}{c}</h2></summary>{body}</details>')
+
+    sec("Notes", notes_html, len(notes), sid="notes")
+    if prod:
+        img_rows = [[_code(m["image"]), _code(m["unit"]), _badge(m["kind"]),
+                     _badge(_de_match(m["match"]), "warn" if str(m["match"]).startswith("fuzzy") else "ok"),
+                     _locs(m.get("found_at", []), 2)] for m in built]
+        img_rows += [[_code(e["image"]), '<span class="muted">—</span>', _badge("external"), _badge("no source"),
+                      _locs(e.get("found_at", []), 2)] for e in ext]
+        sec("Deployed images", _table(["Image", "Module", "Type", "Mapping", "Found in"], img_rows),
+            len(built) + len(ext), sid="images")
+        mods = prod.get("modules", {})
+        mod_rows = [[_code(k), _badge("deployed", "ok") if v == "deployed image" else _e(_de(v))] for k, v in mods.items()]
+        sec("Modules in the prod code folder", _table(["Module", "Reason"], mod_rows, searchable=True),
+            len(mods), open_=len(mods) <= 30, sid="module")
+        if prod.get("parent_poms"):
+            sec("Parent/BOM POMs (pom.xml only)", "<ul>" + "".join(f"<li>{_code(x)}</li>" for x in prod["parent_poms"]) + "</ul>",
+                len(prod["parent_poms"]), open_=False)
+        excl = prod.get("excluded_test_dirs", [])
+        ct = r.get("chart_tests_dropped", [])
+        body = _table(["Excluded test folder"], [[_code(x)] for x in excl], searchable=True)
+        if ct:
+            body += "<h3>Chart test files (not copied)</h3><ul>" + "".join(f"<li>{_code(x)}</li>" for x in ct) + "</ul>"
+        body += f'<p class="muted">Additionally excluded single files: {_e(prod.get("excluded_test_files", 0))}</p>'
+        sec("Excluded test code", body, len(excl) + len(ct), open_=False, sid="tests")
+
+    fs_rows = [[_code(p) + (" " + _badge("sensitive", "crit") if SENSITIVE_PATH.search(p) else ""), _locs(l)]
+               for p, l in fs.items()]
+    sec("Filesystem paths in the container", _table(["Path", "Location"], fs_rows, searchable=True), len(fs), sid="paths")
+    sec("URL / endpoint paths", _table(["Path", "Location"], [[_code(p), _locs(l)] for p, l in urls.items()]),
+        len(urls), sid="urls")
+    if r.get("remote_dependencies"):
+        sec("External chart dependencies (not copied)",
+            _table(["Chart", "Name", "Repository"], [[_code(d["chart"]), _e(d["name"]), _code(d["repository"])]
+                                                     for d in r["remote_dependencies"]]),
+            len(r["remote_dependencies"]))
+    if referenced:
+        sec("Files referenced by the chart",
+            _table(["File", "Reference"], [[_code(c["file"]), "<br>".join(_e(_de(x)) for x in c["reasons"] if not x.startswith("chart file"))]
+                                          for c in referenced]), len(referenced))
+    hc = r.get("hidden_charts") or {}
+    if any(hc.get(k) for k in ("archives", "releases", "inline_values", "skipped_dirs")):
+        body = ""
+        if hc.get("skipped_dirs"):
+            body += f'<p>{_badge("not analysed", "crit")} Charts in skipped folders: ' + ", ".join(_code(x) for x in hc["skipped_dirs"]) + " – include them with <code>--include-generated</code> or <code>--skip-dirs</code>.</p>"
+        body += "<h3>Packaged charts (.tgz / .zip)</h3>" + _table(["Archive", "Chart", "Version", "Path in archive"],
+            [[_code(a["archive"]), _e(a["name"]), _e(a["version"]), _code(a["root"] or ".")] for a in hc.get("archives", [])], empty="None.")
+        body += "<h3>References from deployment tools</h3>" + _table(["Tool", "File", "Release", "Chart", "Kind", "values files"],
+            [[_badge(x["tool"], "info"), _code(x["file"]), _e(x["name"]), _code(x["chart"]), _badge("local", "ok") if x["local"] else _badge("external"),
+              "<br>".join(_code(v) for v in x["values"]) or "—"] for x in hc.get("releases", [])], empty="None.")
+        if hc.get("inline_values"):
+            body += "<h3>Inline values</h3><ul>" + "".join(f"<li>{_code(w)}</li>" for w in hc["inline_values"]) + "</ul>"
+        n = len(hc.get("archives", [])) + len(hc.get("releases", [])) + len(hc.get("skipped_dirs", []))
+        sec("Hidden and referenced charts", body, n, sid="hidden")
+    tn = r.get("test_names_removed")
+    if tn:
+        act_de = {"keep": ("kept", "neutral"), "delete": ("deleted", "crit"), "move": ("moved", "warn"),
+                  "rule-keep": ("kept (rule)", "ok")}
+        if tn.get("manual"):
+            body_manual = "<p>" + _badge(f"{len(tn['manual'])} manual decisions from the rule configuration", "info") + "</p>"
+        else:
+            body_manual = ""
+        body = "<h3>Rules</h3><ol>" + "".join(f"<li>{_e(x)}</li>" for x in tn["rules"]) + "</ol>" + body_manual
+        for er in tn.get("rule_errors", []):
+            body += f'<p>{_badge("invalid rule", "crit")} {_e(er["rule"])}: {_e(er["error"])}</p>'
+        if tn.get("in_src_main"):
+            body += (f'<p>{_badge("Warning", "crit")} {len(tn["in_src_main"])} deleted files are under '
+                     f'<code>src/main</code> and are probably production code – the build may break.</p>')
+        body += "<h3>Deleted / dissolved folders</h3>" + _table(
+            ["Folder", "Kind", "deleted files", "Rule"],
+            [[_code(d["dir"] + "/"), _e("dissolved" if d.get("kind") == "flatten" else "deleted"), _e(d["files"]), _e(d["rule"])]
+             for d in tn["deleted_dirs"]], searchable=len(tn["deleted_dirs"]) > 10)
+        log = tn.get("log", [])
+        cnt = {k: sum(1 for e in log if e["action"] == k) for k in act_de}
+        body += (f"<h3>Log – all files</h3><p>" + " ".join(_badge(f"{act_de[k][0]}: {v}", act_de[k][1]) for k, v in cnt.items()) + "</p>")
+        body += _table(["Status", "File", "Target", "Rule / reason"],
+                       [[_badge(*act_de[e["action"]]), _code(e["path"]), _code(e["to"]) if e.get("to") and e["to"] != e["path"] else "",
+                         _e(" · ".join(x for x in [e.get("rule") or ("no rule applies" if e["action"] == "keep" else ""), e.get("note", "")] if x))]
+                        for e in log], searchable=True)
+        n = len(tn["deleted_dirs"]) + cnt["delete"]
+        sec("Rules & log", body, n, open_=n <= 40, sid="rules")
+    sec("Copied chart files", _table(["File"], [[_code(c["file"])] for c in copied], searchable=True),
+        len(copied), open_=False)
+
+    opts = r.get("options", {})
+    meta = "".join(f"<tr><th>{_e(k)}</th><td>{v}</td></tr>" for k, v in [
+        ("Repository", _code(r.get("repository", ""))),
+        ("Output folder", _code(r.get("output", ""))),
+        ("Charts", ", ".join(_code(c) for c in r.get("charts", [])) or "—"),
+        ("Options", " ".join(_code(o) for o in opts) or "—"),
+        ("Created", _e(r.get("generated_at", ""))),
+        ("Mode", "dry run (nothing copied)" if r.get("dry_run") else "files copied"),
+        ("ZIP", _code(r["zip"]) if r.get("zip") else "—"),
+    ])
+    title = f"Helm analysis – {Path(str(r.get('repository', ''))).name}"
+    return f"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{_e(title)}</title>
+<style>
+:root{{--bg:#f7f7f5;--fg:#1d1d1b;--muted:#6b6b66;--card:#fff;--line:#e3e2dc;--accent:#2f5d8a;
+--ok:#2e7d4f;--okbg:#e6f3ea;--warn:#9a6200;--warnbg:#fbf0dc;--crit:#b3261e;--critbg:#fbe4e2;--info:#2f5d8a;--infobg:#e4edf6}}
+@media (prefers-color-scheme:dark){{:root:not([data-theme=light]){{--bg:#161615;--fg:#ecebe6;--muted:#9c9b94;--card:#1f1f1d;--line:#33332f;
+--accent:#8db4dc;--ok:#7cc79a;--okbg:#1d2e23;--warn:#e0b25e;--warnbg:#33291a;--crit:#f08a82;--critbg:#3a1f1d;--info:#8db4dc;--infobg:#1c2836}}}}
+:root[data-theme=dark]{{--bg:#161615;--fg:#ecebe6;--muted:#9c9b94;--card:#1f1f1d;--line:#33332f;
+--accent:#8db4dc;--ok:#7cc79a;--okbg:#1d2e23;--warn:#e0b25e;--warnbg:#33291a;--crit:#f08a82;--critbg:#3a1f1d;--info:#8db4dc;--infobg:#1c2836}}
+.theme{{position:absolute;top:12px;right:14px;display:flex;border:1px solid var(--line);border-radius:7px;overflow:hidden;background:var(--card);z-index:50;font-size:12px}}
+.theme button{{border:0;background:none;color:var(--muted);padding:5px 10px;cursor:pointer;font:inherit;margin:0;border-radius:0}}
+.theme button[aria-pressed=true]{{background:var(--accent);color:var(--bg)}}
+@media print{{.theme{{display:none}}}}
+*{{box-sizing:border-box}}body{{margin:0;font:14px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif;background:var(--bg);color:var(--fg)}}
+main{{max-width:1200px;margin:0 auto;padding:32px 24px 64px}}
+h1{{font-size:24px;margin:0 0 4px}}h2{{font-size:17px;margin:0;display:inline}}h3{{font-size:14px;margin:18px 0 6px}}
+.sub{{color:var(--muted);margin:0 0 20px}}
+.meta{{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:4px 14px;margin-bottom:20px}}
+.meta th{{text-align:left;color:var(--muted);font-weight:500;width:140px;padding:6px 8px 6px 0;vertical-align:top}}.meta td{{padding:6px 0}}
+.tiles{{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px;margin-bottom:24px}}
+.tile{{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:12px 14px}}
+.num{{font-size:24px;font-weight:600;font-variant-numeric:tabular-nums}}.lbl{{color:var(--muted);font-size:12px}}
+details{{background:var(--card);border:1px solid var(--line);border-radius:8px;margin-bottom:14px;padding:0 16px}}
+summary{{cursor:pointer;padding:14px 0;list-style:none}}summary::-webkit-details-marker{{display:none}}
+summary::before{{content:"▸";display:inline-block;width:16px;color:var(--muted);transition:transform .15s}}
+details[open]>summary::before{{transform:rotate(90deg)}}details[open]>summary{{border-bottom:1px solid var(--line);margin-bottom:12px}}
+details>*:last-child{{margin-bottom:16px}}
+.count{{font-size:12px;font-weight:500;color:var(--muted);background:var(--bg);border:1px solid var(--line);border-radius:10px;padding:1px 8px;margin-left:6px;vertical-align:middle}}
+.tw{{overflow-x:auto}}table{{border-collapse:collapse;width:100%}}
+th,td{{text-align:left;padding:7px 10px;border-bottom:1px solid var(--line);vertical-align:top}}
+thead th{{font-size:12px;color:var(--muted);font-weight:600;position:sticky;top:0;background:var(--card)}}
+code{{font:12.5px ui-monospace,SFMono-Regular,Consolas,monospace;overflow-wrap:anywhere}}
+.muted{{color:var(--muted)}}
+.badge{{display:inline-block;font-size:11.5px;font-weight:600;border-radius:4px;padding:1px 7px;white-space:nowrap;background:var(--bg);border:1px solid var(--line)}}
+.badge.ok{{color:var(--ok);background:var(--okbg);border-color:transparent}}
+.badge.warn{{color:var(--warn);background:var(--warnbg);border-color:transparent}}
+.badge.crit{{color:var(--crit);background:var(--critbg);border-color:transparent}}
+.badge.info{{color:var(--info);background:var(--infobg);border-color:transparent}}
+.filter{{width:100%;max-width:320px;padding:6px 10px;margin:0 0 10px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--fg);font:inherit}}
+footer{{color:var(--muted);font-size:12px;margin-top:28px}}
+@media print{{details{{break-inside:avoid}}.filter{{display:none}}details:not([open])>*:not(summary){{display:block}}}}
+</style><script>(function(){{try{{var t=localStorage.getItem('opf.theme');if(t==='light'||t==='dark')document.documentElement.setAttribute('data-theme',t);}}catch(e){{}}}})();</script></head><body><div class="theme" role="group" aria-label="Theme"><button type="button" data-theme-set="auto" title="Follow system setting">Auto</button><button type="button" data-theme-set="light">Light</button><button type="button" data-theme-set="dark">Dark</button></div><main>
+<h1>{_e(title)}</h1>
+<p class="sub">Helm charts, referenced files, production paths{" and production code without tests" if prod else ""}</p>
+<table class="meta">{meta}</table>
+<div class="tiles">{tiles_html}</div>
+{"".join(sections)}
+<footer>Static analysis with helm_project_files.py. Helm templates were not executed; third-party libraries are not included.</footer>
+</main>
+<script>
+function filterTable(inp,id){{var q=inp.value.toLowerCase();document.querySelectorAll('#'+id+' tbody tr').forEach(function(tr){{tr.style.display=tr.textContent.toLowerCase().indexOf(q)>-1?'':'none';}});}}
+window.addEventListener('beforeprint',function(){{document.querySelectorAll('details').forEach(function(d){{d.setAttribute('open','');}});}});
+</script><script>(function(){{function cur(){{return document.documentElement.getAttribute('data-theme')||'auto';}}function mark(){{document.querySelectorAll('[data-theme-set]').forEach(function(b){{b.setAttribute('aria-pressed',b.getAttribute('data-theme-set')===cur()?'true':'false');}});}}document.querySelectorAll('[data-theme-set]').forEach(function(b){{b.addEventListener('click',function(){{var t=b.getAttribute('data-theme-set');if(t==='auto')document.documentElement.removeAttribute('data-theme');else document.documentElement.setAttribute('data-theme',t);try{{if(t==='auto')localStorage.removeItem('opf.theme');else localStorage.setItem('opf.theme',t);}}catch(e){{}}mark();}});}});mark();}})();</script></body></html>"""
+
+
+def make_zip(out: Path) -> Path | None:
+    """Pack the output folder into <output>.zip (top-level folder = output folder name)."""
+    if not out.is_dir() or not any(out.iterdir()):
+        return None
+    target = out.parent / f"{out.name}.zip"
+    import zipfile
+    with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED, allowZip64=True) as z:
+        for f in sorted(out.rglob("*")):
+            if f.is_file() and not f.is_symlink():
+                z.write(f, (Path(out.name) / f.relative_to(out)).as_posix())
+    return target
+
+
+def write_reports(report: dict, args, out: Path) -> None:
+    if getattr(args, "zip", False) and not args.dry_run:
+        z = make_zip(out)
+        if z:
+            report["zip"] = str(z)
+            print(f"\nZIP: {z}  ({z.stat().st_size / 1048576:.1f} MB)")
+    report.setdefault("generated_at", datetime.now().strftime("%Y-%m-%d %H:%M"))
+    report.setdefault("options", [a for a in sys.argv[1:] if a.startswith("--") and a not in ("--repo", "--output", "--report", "--html")])
+    if args.report:
+        Path(args.report).write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+        print(f"\nReport: {args.report}")
+    if getattr(args, "baseline", None):
+        write_baseline(args, out, report)
+    if not args.no_html:
+        target = Path(args.html) if args.html else out.parent / f"{out.name}_report.html"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(render_html(report), encoding="utf-8")
+        print(f"HTML report: {target}")
+
+
+LAST_PLAN: dict = {}
+PROD_REASONS: dict = {}
+
+
+def _dir_name(p: str) -> str:
+    return p.rsplit("/", 1)[0] if "/" in p else ""
+
+
+def _base_name(p: str) -> str:
+    return p.rsplit("/", 1)[-1]
+
+
+def file_ext(name: str) -> str:
+    i = name.rfind(".")
+    return name[i + 1:].lower() if i > 0 else ""
+
+
+def baseline_doc(entries: list[dict], source: str, root: str, output_zip: str | None, helm: bool, rules: list[str],
+                 skipped: list[str] | None = None, skip_list: list[str] | None = None) -> dict:
+    """Every file and folder with status keep/delete - same format as 'Baseline (JSON)' in only-prod-files.html."""
+    files, folders = [], {}
+    for e in sorted(entries, key=lambda x: x["path"]):
+        path, keep = e["path"], bool(e["keep"])
+        name, folder = _base_name(path), _dir_name(path)
+        row = {"zip": source, "path": path, "folder": folder, "filename": name, "extension": file_ext(name),
+               "status": "keep" if keep else "delete", "prod": keep}
+        if keep and e.get("target") and e["target"] != path:
+            row["target"] = e["target"]
+        row["reason"] = e.get("reason") or ""
+        files.append(row)
+        d = folder
+        while d:
+            folders.setdefault(d, [0, 0])[0 if keep else 1] += 1
+            d = _dir_name(d)
+    status = lambda kd: "keep" if kd[1] == 0 else "delete" if kd[0] == 0 else "partial"
+    folder_rows = [{"zip": source, "path": d + "/*", "folder": d, "name": _base_name(d), "status": status(folders[d]),
+                    "keep": folders[d][0], "delete": folders[d][1]} for d in sorted(folders)]
+
+    def top(st):
+        return [f["path"] for f in folder_rows if f["status"] == st
+                and not (_dir_name(f["folder"]) and _dir_name(f["folder"]) in folders and status(folders[_dir_name(f["folder"])]) == st)]
+    skipped_rows = [{"zip": source, "path": d + "/*", "folder": d, "name": _base_name(d), "status": "skipped", "keep": 0, "delete": 0}
+                    for d in sorted(set(skipped or []))]
+    all_folders = sorted(folder_rows + skipped_rows, key=lambda f: f["path"])
+
+    def under_delete(d):
+        x = _dir_name(d)
+        while x:
+            if x in folders and status(folders[x]) == "delete":
+                return True
+            x = _dir_name(x)
+        return False
+    keep_n = sum(1 for f in files if f["prod"])
+    return {"format": "only-prod-files/baseline", "version": 1,
+            "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "source": {"zip": source, "root": root}, "output_zip": output_zip, "helm_filter": bool(helm), "rules": rules,
+            "skip_list": list(skip_list or []),
+            "summary": {"files": len(files), "keep": keep_n, "delete": len(files) - keep_n, "folders": len(folder_rows),
+                        "skipped_folders": len(skipped_rows)},
+            "matching": "Paths are relative to source.root. A file not listed is decided by its deepest folder in keep_globs/delete_globs; "
+                        "folders with status 'partial' contain both. Folders with status 'skipped' (skip list) were not read and are not prod.",
+            "keep_globs": top("keep"),
+            "delete_globs": sorted(top("delete") + [r["path"] for r in skipped_rows if not under_delete(r["folder"])]),
+            "skipped_globs": [r["path"] for r in skipped_rows], "files": files, "folders": all_folders}
+
+
+def write_baseline(args, out: Path, report: dict) -> None:
+    repo = Path(report["repository"])
+    if LAST_PLAN:
+        def reason(e):
+            if LAST_PLAN["helm"] and e["action"] == "keep" and not e.get("rule") and not e.get("note"):
+                return "Helm: " + PROD_REASONS.get(e["path"], "Helm chart file")
+            return " · ".join(x for x in (e.get("rule"), e.get("note")) if x)
+        entries = [{"path": e["path"], "keep": e["action"] != "delete", "target": e.get("to"), "reason": reason(e)}
+                   for e in LAST_PLAN["entries"]]
+        rules, helm = LAST_PLAN["rules"], LAST_PLAN["helm"]
+    else:                                   # no rule step: kept = copied 1:1 into the output folder
+        entries = []
+        outr = out.resolve()
+        for dirpath, dirnames, filenames in os.walk(repo):
+            dp = Path(dirpath)
+            dirnames[:] = sorted(x for x in dirnames if not skip_abs(dp / x) and (dp / x).resolve() != outr and not (dp / x).is_symlink())
+            for fn in filenames:
+                r_ = (dp / fn).relative_to(repo).as_posix()
+                kept = (out / r_).is_file()
+                entries.append({"path": r_, "keep": kept, "reason": "copied" if kept else "not copied"})
+        rules, helm = [], bool(args.prod_code)
+    skipped, outr = [], out.resolve()
+    for dirpath, dirnames, _ in os.walk(repo):
+        dp = Path(dirpath)
+        keep_d = []
+        for x in sorted(dirnames):
+            if (dp / x).is_symlink() or (dp / x).resolve() == outr:
+                continue
+            if skip_abs(dp / x):
+                skipped.append((dp / x).relative_to(repo).as_posix())
+            else:
+                keep_d.append(x)
+        dirnames[:] = keep_d
+    skip_list = [x.strip() for x in args.skip_dirs.split(",") if x.strip()] if args.skip_dirs is not None else sorted(SKIP_DIRS)
+    doc = baseline_doc(entries, args.source_name or repo.name, repo.name,
+                       Path(report["zip"]).name if report.get("zip") else None, helm, rules, skipped, skip_list)
+    Path(args.baseline).parent.mkdir(parents=True, exist_ok=True)
+    Path(args.baseline).write_text(json.dumps(doc, indent=2, ensure_ascii=False), encoding="utf-8")
+    s_ = doc["summary"]
+    print(f"Baseline: {args.baseline}  ({s_['files']} files: {s_['keep']} keep, {s_['delete']} delete; {s_['folders']} folders, "
+          f"{s_['skipped_folders']} skipped)")
+
+
+def plan_step(repo: Path, out: Path, rel, rules: list[dict], overrides: dict, prod_set: set | None,
+              copied_now: set[str], dry_run: bool) -> dict:
+    """Apply browser rules like only-prod-files.html: plan over all repository files, prod_set = Helm filter."""
+    files, dirs = [], []
+    for dirpath, dirnames, filenames in os.walk(repo):
+        dp = Path(dirpath)
+        dirnames[:] = sorted(x for x in dirnames if not skip_abs(dp / x) and (dp / x).resolve() != out and not (dp / x).is_symlink())
+        for d in dirnames:
+            dirs.append((dp / d).relative_to(repo).as_posix())
+        for fn in filenames:
+            files.append((dp / fn).relative_to(repo).as_posix())
+    pl = rules_plan(files, dirs, rules, overrides, prod_set)
+    LAST_PLAN.clear()
+    LAST_PLAN.update(entries=pl["entries"], rules=[rule_label(i, r) + ("" if r.get("enabled", True) else " (off)") for i, r in enumerate(rules)],
+                     helm=prod_set is not None)
+    desired = {r["to"]: r["from"] for r in pl["remaining"]}
+    if not dry_run:
+        for f in copied_now - set(desired):
+            t = out / f
+            if t.is_file():
+                t.unlink()
+        for to, src in desired.items():
+            dst = out / to
+            if not dst.is_file() or to != src:
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(repo / src, dst)
+        for dirpath, _, _ in sorted(os.walk(out), key=lambda x: -len(x[0])):
+            if Path(dirpath) != out:
+                try:
+                    os.rmdir(dirpath)
+                except OSError:
+                    pass
+    in_deleted = lambda p: any(p.startswith(d["dir"] + "/") for d in pl["deleted_dirs"])
+    return {
+        "rules": [rule_label(i, r) + ("" if r.get("enabled", True) else " (off)") for i, r in enumerate(rules)],
+        "rule_errors": pl["errors"], "dry_run": dry_run, "helm_filter": prod_set is not None,
+        "deleted_dirs": pl["deleted_dirs"],
+        "deleted_files": [e["path"] for e in pl["entries"] if e["action"] == "delete" and not in_deleted(e["path"])],
+        "moved_files": [{"from": e["path"], "to": e["to"], "rule": e["rule"]} for e in pl["entries"] if e.get("to") and e["to"] != e["path"]],
+        "kept_by_rule": [{"path": e["path"], "rule": e["rule"]} for e in pl["entries"] if e["action"] == "rule-keep"],
+        "in_src_main": pl["src_main"], "manual": overrides, "log": pl["entries"], "remaining": sorted(desired),
+    }
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--repo", required=True, help="local repository root")
+    ap.add_argument("--output", required=True, help="new folder for the copies (must not be inside --repo)")
+    ap.add_argument("--report", help="write JSON report to this file")
+    ap.add_argument("--chart", action="append", default=[], help="chart dir or Chart.yaml relative to --repo (repeatable)")
+    ap.add_argument("--dry-run", action="store_true", help="analyse only, copy nothing")
+    ap.add_argument("--force", action="store_true", help="allow a non-empty --output folder")
+    ap.add_argument("--include-generated", action="store_true",
+                    help="also search build output (target/, build/) for charts generated at build time")
+    ap.add_argument("--prod-code", action="store_true",
+                    help="also copy the production source of every image the chart deploys "
+                         "(plus internal module dependencies), without test code; chart test pods are dropped")
+    ap.add_argument("--manifests", action="store_true",
+                    help="with --prod-code: also read images from plain Kubernetes manifests "
+                         "(automatic when no chart exists)")
+    ap.add_argument("--html", help="HTML report path (default: <output>_report.html next to the output folder)")
+    ap.add_argument("--no-html", action="store_true", help="do not write the HTML report")
+    ap.add_argument("--drop-test", action="append", default=[],
+                    choices=["files", "dirs", "dirs-keep-files", "all"],
+                    help="after copying, remove test-named entries from the OUTPUT folder: "
+                         "files = files only; dirs = folders incl. their files; "
+                         "dirs-keep-files = remove folders but move their files up one level; "
+                         "all = dirs + files (repeatable, e.g. --drop-test dirs-keep-files --drop-test files)")
+    ap.add_argument("--test-match", choices=["token", "substring"], default="token",
+                    help="token (default): 'test' as a word (FooTest, test_foo, foo-tests) - "
+                         "ExecuteStatusCount is NOT a match; substring: literal *test* anywhere in the name")
+    ap.add_argument("--rules", help="JSON rule configuration (export from only-prod-files.html)")
+    ap.add_argument("--baseline", help="write a baseline JSON: every file and folder (dir/*) with ZIP name, path, file name, "
+                                       "extension and status keep/delete (e.g. for Refindings)")
+    ap.add_argument("--source-name", help="name written as 'zip' in the baseline (default: repository folder name)")
+    ap.add_argument("--rules-inline", help="rule configuration as a JSON string (same format as --rules)")
+    ap.add_argument("--rules-b64", help="rule configuration as base64-encoded JSON (shell-safe, used by 'Copy as Python command')")
+    ap.add_argument("--skip-dirs", help="comma-separated skip list: a name or name glob (node_modules, *.egg-info) skips that folder "
+                                         "everywhere; an entry with / is a path from the repository root (docs/*, frontend/build/*, "
+                                         "**/generated) (default: .git,node_modules,target,build,.gradle,.idea,__pycache__,.venv,venv,dist)")
+    ap.add_argument("--all-files", action="store_true",
+                    help="no Helm filter: start from every file of the repository (rules decide what is removed)")
+    ap.add_argument("--zip", action="store_true",
+                    help="also pack the finished output folder into <output>.zip for hand-over")
+    ap.add_argument("--keep-prod", action="store_true",
+                    help="never delete files with 'prod'/'production' as a word in the name")
+    args = ap.parse_args()
+    drop_modes = set(args.drop_test)
+    if "all" in drop_modes:
+        drop_modes = (drop_modes - {"all"}) | {"files", "dirs"}
+    if {"dirs", "dirs-keep-files"} <= drop_modes:
+        ap.error("--drop-test dirs and dirs-keep-files exclude each other")
+
+    rules = legacy_rules(drop_modes, args.test_match, args.keep_prod)
+    overrides = {}
+    cfg = load_rule_config(args)
+    if cfg is not None:
+        rules += cfg["rules"]
+        overrides = cfg["overrides"]
+        if cfg["helmFilter"] and not args.prod_code:
+            print("note: the rule configuration has the Helm filter switched on - add --prod-code to keep only deployed code")
+    if args.all_files and args.prod_code:
+        ap.error("--all-files and --prod-code exclude each other")
+    global SKIP_DIRS
+    if args.skip_dirs is not None:
+        SKIP_DIRS = {x.strip() for x in args.skip_dirs.split(",") if x.strip()}
+    compile_skip()
+
+    def drop_step() -> dict | None:
+        if cfg is not None:
+            return None                  # handled by plan_step (whole repository, like the browser)
+        if not rules or not drop_modes:
+            return None
+        if args.dry_run:
+            print("\n(rules skipped in --dry-run: nothing was copied)")
+            return None
+        res = apply_rules(out, rules, False, overrides)
+        print_drop(res)
+        return res
+
+    repo = Path(args.repo).resolve()
+    out = Path(args.output).resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: repository not found: {repo}")
+    if inside(out, repo) or inside(repo, out):
+        sys.exit("error: --output must be outside --repo (and must not contain it)")
+    if out.exists() and any(out.iterdir()) and not args.force and not args.dry_run:
+        sys.exit(f"error: {out} is not empty (use --force)")
+
+    def rel(p: Path) -> str:
+        try:
+            return p.resolve().relative_to(repo).as_posix()
+        except ValueError:
+            return str(p)
+
+    global INCLUDE_GENERATED, SKIP_ROOT
+    INCLUDE_GENERATED = args.include_generated
+    SKIP_ROOT = repo
+    charts = discover_charts(repo, args.chart, {out})
+    if not charts and args.prod_code:
+        print(f"No Helm chart found in {repo}; reading images from Kubernetes manifests instead.")
+        sel0 = HelmSelection(cfg["helmSelection"], [], [], [], []) if cfg is not None and cfg["helmSelection"] else None
+        prod = run_prod_code(repo, out, [], rel, args, {out}, None, sel0, cfg["imageMap"] if cfg else None)
+        rep = {"repository": str(repo), "output": str(out), "dry_run": args.dry_run, "charts": [], "prod_code": prod}
+        dropped = drop_step()
+        if cfg is not None:
+            dropped = plan_step(repo, out, rel, rules, overrides, set(prod["_files"]), set(prod["_files"]), args.dry_run)
+            print_drop(dropped)
+        if dropped:
+            rep["test_names_removed"] = dropped
+        write_reports(rep, args, out)
+        return 0 if prod["images_built_here"] else 2
+    if not charts and args.all_files:
+        rep = {"repository": str(repo), "output": str(out), "dry_run": args.dry_run, "charts": []}
+        if cfg is not None or rules:
+            rep["test_names_removed"] = plan_step(repo, out, rel, rules, overrides, None, set(), args.dry_run)
+            print_drop(rep["test_names_removed"])
+        else:
+            plan_step(repo, out, rel, [], {}, None, set(), args.dry_run)
+        write_reports(rep, args, out)
+        return 0
+    if not charts:
+        print(f"No Helm chart (Chart.yaml) found in {repo}"
+              + (" (including target/, build/)." if INCLUDE_GENERATED else "."))
+        gens = find_generators(repo, {out})
+        if gens:
+            print("\nThe chart is probably generated at build time:")
+            for f, line, desc in gens:
+                print(f"  * {desc}: {f}:{line}")
+            print("Build the project first (e.g. mvn -DskipTests package) and rerun with --include-generated.")
+        else:
+            print("Hint: plain Kubernetes manifests / Kustomize are not covered by this script.")
+        write_reports({"repository": str(repo), "output": str(out), "dry_run": args.dry_run, "charts": [],
+                       "generators": [{"file": f"{f}:{line}", "type": desc} for f, line, desc in gens]}, args, out)
+        return 2
+
+    res = Result()
+    queue, seen = list(charts), set()
+    while queue:
+        chart = queue.pop(0)
+        if chart in seen:
+            continue
+        seen.add(chart)
+        queue.extend(analyse_chart(chart, repo, res, rel))
+
+    # hidden charts: packaged archives, deployment-tool references, charts in skipped folders
+    arch = archive_charts(repo, {out}, rel)
+    refs = deploy_refs(repo, rel)
+    hidden_skipped = [] if INCLUDE_GENERATED else skipped_charts(repo, rel)
+    for lc in refs["local_charts"]:
+        cd = (repo / lc).resolve()
+        if cd not in seen and not (skipped_ancestor(Path(lc).parts) and not INCLUDE_GENERATED):
+            queue = [cd]
+            while queue:
+                c = queue.pop(0)
+                if c in seen:
+                    continue
+                seen.add(c)
+                queue.extend(analyse_chart(c, repo, res, rel))
+    for a in arch:
+        res.copy[(repo / a["archive"]).resolve()].add(f"packaged chart {a['name'] or a['root']}")
+    for vf in refs["values_files"]:
+        if not (skipped_ancestor(Path(vf).parts[:-1]) and not INCLUDE_GENERATED):
+            res.copy[(repo / vf).resolve()].add("values file referenced by a deployment tool")
+    for rf in refs["ref_files"]:
+        res.copy[(repo / rf).resolve()].add("deployment reference (helmfile/Argo CD/Flux/Kustomize)")
+    hidden_imgs = extra_images(arch, refs, repo, rel)
+
+    sel = None
+    if args.prod_code and cfg is not None and cfg["helmSelection"]:
+        sel_charts = [rel(c) for c in sorted(seen)] + [f"{a['archive']}!/{a['root']}" if a["root"] else f"{a['archive']}!" for a in arch]
+        sel = HelmSelection(cfg["helmSelection"], sel_charts, refs["releases"], refs["inline"], refs["values_files"])
+        for src in list(res.copy):
+            if not sel.origin_active(rel(src), res.copy[src]):
+                del res.copy[src]
+
+    dropped_tests = []
+    if args.prod_code:
+        for src in list(res.copy):
+            if is_chart_test(src):
+                dropped_tests.append(rel(src))
+                del res.copy[src]
+
+    copied = []
+    for src in sorted(res.copy, key=rel):
+        dest = (out / rel(src)).resolve()
+        if not inside(dest, out):
+            continue
+        if not args.dry_run:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dest)
+        copied.append({"file": rel(src), "reasons": sorted(res.copy[src])})
+
+    extra = [c for c in copied if not any(r.startswith(("chart file", "packaged")) for r in c["reasons"])]
+    print(f"Charts: {len(seen)}  ({', '.join(rel(c) for c in sorted(seen))})")
+    print(f"{'Would copy' if args.dry_run else 'Copied'}: {len(copied)} files "
+          f"({len(copied) - len(extra)} chart files, {len(extra)} referenced files) -> {out}")
+    for c in extra:
+        print(f"  + {c['file']}  <- {c['reasons'][0]}")
+    if res.missing:
+        print(f"\nReferenced but not in repository ({len(res.missing)}):")
+        for m in res.missing:
+            print(f"  ! {m['reference']}  ({m['via']} @ {m['at']})")
+    if res.dynamic:
+        print(f"\nDynamic .Files references, check manually ({len(res.dynamic)}):")
+        for d in res.dynamic:
+            print(f"  ? {d['at']}: {d['call']}")
+    if res.remote_deps:
+        print(f"\nRemote dependencies, not copied ({len(res.remote_deps)}):")
+        for d in res.remote_deps:
+            print(f"  ~ {d['name']} from {d['repository']}")
+    if res.container_paths:
+        kinds = defaultdict(list)
+        for p_ in sorted(res.container_paths):
+            kinds[path_kind(p_)].append(p_)
+        print(f"\nAbsolute filesystem paths ({len(kinds['filesystem'])}):")
+        for p_ in kinds["filesystem"]:
+            print(f"  / {p_}  @ {sorted(res.container_paths[p_])[0]}")
+        if kinds["url"]:
+            print(f"\nURL/endpoint paths ({len(kinds['url'])}): {', '.join(kinds['url'])}")
+    if dropped_tests:
+        print(f"\nChart test files not copied ({len(dropped_tests)}): {', '.join(dropped_tests)}")
+
+    if arch or refs["releases"] or hidden_skipped:
+        print("\nHidden / referenced charts:")
+        for a in arch:
+            print(f"  [archive]   {a['archive']}!/{a['root'] or '.'}  ({a['name']} {a['version']})")
+        for r_ in refs["releases"]:
+            print(f"  [{r_['tool']}] {r_['file']}: {r_['name']} -> {r_['chart']}{'  (local)' if r_['local'] else ''}"
+                  + (f"  values: {', '.join(r_['values'])}" if r_['values'] else ""))
+        for w, _ in refs["inline"]:
+            print(f"  [inline values] {w}")
+        for h_ in hidden_skipped:
+            print(f"  [skipped dir] {h_}  -> not analysed; use --include-generated")
+    prod = run_prod_code(repo, out, sorted(seen), rel, args, {out}, hidden_imgs, sel, cfg["imageMap"] if cfg else None) if args.prod_code else None
+    dropped = drop_step()
+    if cfg is not None or args.all_files:
+        copied_now = {c["file"] for c in copied} | set(prod["_files"] if prod else [])
+        prod_set = None if args.all_files else copied_now
+        dropped = plan_step(repo, out, rel, rules, overrides, prod_set, copied_now, args.dry_run)
+        if cfg is not None or rules:
+            print_drop(dropped)
+        else:
+            dropped = None
+
+    if True:
+        report = {
+            "repository": str(repo),
+            "output": str(out),
+            "dry_run": args.dry_run,
+            "charts": [rel(c) for c in sorted(seen)],
+            "copied": copied,
+            "missing": res.missing,
+            "dynamic": res.dynamic,
+            "remote_dependencies": res.remote_deps,
+            "filesystem_paths": {k: sorted(v) for k, v in sorted(res.container_paths.items()) if path_kind(k) == "filesystem"},
+            "url_paths": {k: sorted(v) for k, v in sorted(res.container_paths.items()) if path_kind(k) == "url"},
+            "hidden_charts": {"archives": [{k: v for k, v in a.items() if k not in ("values", "templates")} for a in arch],
+                              "releases": refs["releases"], "inline_values": [w for w, _ in refs["inline"]],
+                              "values_files": refs["values_files"], "skipped_dirs": hidden_skipped},
+        }
+        if prod is not None:
+            report["chart_tests_dropped"] = dropped_tests
+            report["prod_code"] = {k: v for k, v in prod.items() if k != "_files"}
+        if dropped:
+            report["test_names_removed"] = dropped
+        write_reports(report, args, out)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except BrokenPipeError:  # e.g. output piped into head
+        sys.stderr.close()
+        sys.exit(0)
