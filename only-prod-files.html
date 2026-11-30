@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Only Prod Files 1.6 – rules, Helm analysis, log</title>
+<title>Only Prod Files 1.7 – rules, Helm analysis, log</title>
 <style>
 :root{--bg:#f7f7f5;--fg:#1d1d1b;--muted:#6b6b66;--card:#fff;--line:#e3e2dc;--accent:#2f5d8a;--accentfg:#fff;
 --ok:#2e7d4f;--okbg:#e6f3ea;--warn:#9a6200;--warnbg:#fbf0dc;--crit:#b3261e;--critbg:#fbe4e2;--info:#2f5d8a;--infobg:#e4edf6;--mark:#fff1a8}
@@ -109,13 +109,13 @@ details.helm-chart>summary{cursor:pointer;padding:4px 0}
 .loc:hover{color:var(--accent)}
 footer{color:var(--muted);font-size:12px;margin-top:24px}
 </style>
-<script>const APP_VERSION = "1.6", APP_URL = "https://github.com/NoAuthZone/Only-Prod-Files";</script>
+<script>const APP_VERSION = "1.7", APP_URL = "https://github.com/NoAuthZone/Only-Prod-Files";</script>
 <script>(function(){try{var t=localStorage.getItem('opf.theme');if(t==='light'||t==='dark')document.documentElement.setAttribute('data-theme',t);}catch(e){}})();</script>
 </head>
 <body>
 <div class="theme" role="group" aria-label="Theme"><button type="button" data-theme-set="auto" title="Follow system setting">Auto</button><button type="button" data-theme-set="light">Light</button><button type="button" data-theme-set="dark">Dark</button></div>
 <main>
-<h1>Only Prod Files <span class="ver">v1.6</span></h1>
+<h1>Only Prod Files <span class="ver">v1.7</span></h1>
 <p class="sub">Load a ZIP file or folder, apply rules, analyse Helm charts and create a cleaned ZIP. Everything runs locally in your browser. · <a href="https://github.com/NoAuthZone/Only-Prod-Files" target="_blank" rel="noopener noreferrer">GitHub</a></p>
 
 <section class="card">
@@ -225,7 +225,7 @@ footer{color:var(--muted);font-size:12px;margin-top:24px}
   </div>
 </div>
 
-<footer>Rules identical to <span class="mono">helm_project_files.py --rules</span> (export via "Export rules"). Files are only deleted after confirmation and only in the loaded folder.<br>Only Prod Files v1.6 · <a href="https://github.com/NoAuthZone/Only-Prod-Files" target="_blank" rel="noopener noreferrer">github.com/NoAuthZone/Only-Prod-Files</a></footer>
+<footer>Rules identical to <span class="mono">helm_project_files.py --rules</span> (export via "Export rules"). Files are only deleted after confirmation and only in the loaded folder.<br>Only Prod Files v1.7 · <a href="https://github.com/NoAuthZone/Only-Prod-Files" target="_blank" rel="noopener noreferrer">github.com/NoAuthZone/Only-Prod-Files</a></footer>
 </main>
 
 <script>
@@ -1066,7 +1066,7 @@ async function analyseHelm(){
         for (const m of text.matchAll(TPL_IMAGE_RAW)) {
           const img = tplImageAt(m[1], text, m.index, tctx), line = text.slice(0, m.index).split("\n").length; tplAt.set(line, img);
           if (img) addTplImg(img, `${src}:${line}`, {file: src, line});
-          else if (!(plainAt.has(line) && imageBasename(plainAt.get(line)))) {
+          if ((!img || PLACEHOLDER_IMAGES.has(imageBasename(img))) && !(plainAt.has(line) && imageBasename(plainAt.get(line)) && !PLACEHOLDER_IMAGES.has(imageBasename(plainAt.get(line))))) {
             let cn = containerName(text, m.index);
             if (cn.includes("{{")) cn = tplText(cn.replace(/^["']|["']$/g, ""), {...tctx, dot: tplDot(text, m.index), vars: tplVarsBefore(text, m.index, tctx)}, 0);
             cn = cn.replace(/^["']|["']$/g, "");
@@ -1436,13 +1436,14 @@ async function skaffoldMap(files){
   return out;
 }
 
+const PLACEHOLDER_IMAGES = new Set(["nginx"]);   // "helm create" default – the pipeline sets the real image
 const APP_POM = /jib-maven-plugin|spring-boot-maven-plugin|quarkus-maven-plugin|<packaging>\s*war\s*</;
 const APP_GRADLE = /org\.springframework\.boot|com\.google\.cloud\.tools\.jib|io\.quarkus|["']application["']|^\s*application\s*$|\bapplication\s*\{|["']war["']|^\s*war\s*$/m;
 /* images that only the pipeline knows: unresolved image lines → container / chart name → module; or the only application of the repo */
 function pipelinePlan(H, units, skaf){
   const extra = new Map(), forced = new Map(), lines = [...(H.pipelineLines || [])].sort((a, b) => cmp(a.file, b.file) || a.line - b.line);
   if (!lines.length) return {extra, forced};
-  const known = new Set([...H.images.keys()].map(imageBasename).filter(Boolean));
+  const known = new Set([...H.images.keys()].map(imageBasename).filter(Boolean)), known0 = new Set(known);
   const covered = new Set([...known].map(b => matchImage(b, units, skaf, H.ciHints)[0]).filter(Boolean).map(u => u.path));
   for (const pl of lines) for (const c of pl.cands) {
     const base = imageBasename(c); if (!base) continue;
@@ -1453,8 +1454,9 @@ function pipelinePlan(H, units, skaf){
   const own = [...H.images.keys()].concat([...extra.keys()]).some(r => { const b = imageBasename(r); return b && matchImage(b, units, skaf, H.ciHints)[0]; });
   if (!own) {
     const apps = [...units.values()].filter(u => u.app && !TESTLIKE_NAME.test(u.name) && !testlikePath((u.path || "").split("/").filter(Boolean))).sort((a, b) => cmp(a.path, b.path));
-    const c = lines[0].cands.find(x => imageBasename(x));
-    if (apps.length === 1 && c) { if (!extra.has(c)) extra.set(c, []); extra.get(c).push(lines[0].loc); forced.set(imageBasename(c), apps[0]); }
+    let pick = null;
+    for (const pl of lines) { const c = pl.cands.find(x => imageBasename(x) && !known0.has(imageBasename(x))); if (c) { pick = [pl, c]; break; } }
+    if (apps.length === 1 && pick) { const [pl, c] = pick; if (!extra.has(c)) extra.set(c, []); extra.get(c).push(pl.loc); forced.set(imageBasename(c), apps[0]); }
   }
   return {extra, forced};
 }

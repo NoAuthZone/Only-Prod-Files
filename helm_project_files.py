@@ -44,11 +44,11 @@ code that actually runs:
 Static analysis only: Helm templates are not executed; third-party libraries
 are not copied, only code from the repository.
 
-Version 1.6 - https://github.com/NoAuthZone/Only-Prod-Files
+Version 1.7 - https://github.com/NoAuthZone/Only-Prod-Files
 """
 from __future__ import annotations
 
-__version__ = "1.6"
+__version__ = "1.7"
 PROJECT_URL = "https://github.com/NoAuthZone/Only-Prod-Files"
 
 import argparse
@@ -1271,11 +1271,12 @@ def tpl_image_at(raw: str, text: str, idx: int, ctx) -> str:
 
 def tpl_images_from(text: str, where: str, ctx) -> None:
     bt = blank_actions(text)
-    plain_ok = {bt.count("\n", 0, m.start()) + 1 for m in IMAGE_LINE.finditer(bt) if image_basename(m.group(1))}
+    plain_ok = {bt.count("\n", 0, m.start()) + 1 for m in IMAGE_LINE.finditer(bt)
+                if image_basename(m.group(1)) and image_basename(m.group(1)) not in PLACEHOLDER_IMAGES}
     for m in TPL_IMAGE_RAW.finditer(text):
         img = tpl_image_at(m.group(1), text, m.start(), ctx)
         line_no = text.count("\n", 0, m.start()) + 1
-        if not img and line_no not in plain_ok:
+        if (not img or image_basename(img) in PLACEHOLDER_IMAGES) and line_no not in plain_ok:
             cn = container_name(text, m.start())
             if "{{" in cn:
                 c2 = dict(ctx, dot=_tpl_dot(text, m.start()))
@@ -1725,7 +1726,8 @@ def index_units(repo: Path, skip: set[Path]) -> dict[Path, Unit]:
 
 APP_POM = re.compile(r"jib-maven-plugin|spring-boot-maven-plugin|quarkus-maven-plugin|<packaging>\s*war\s*<")
 APP_GRADLE = re.compile(r"""org\.springframework\.boot|com\.google\.cloud\.tools\.jib|io\.quarkus|["']application["']|^\s*application\s*$|\bapplication\s*\{|["']war["']|^\s*war\s*$""", re.M)
-PIPELINE_LINES: list = []   # unresolved image lines: {"file", "line", "cands"}
+PIPELINE_LINES: list = []
+PLACEHOLDER_IMAGES = {"nginx"}   # "helm create" default - the pipeline sets the real image   # unresolved image lines: {"file", "line", "cands"}
 
 
 def container_name(text: str, idx: int) -> str:
@@ -1760,6 +1762,7 @@ def pipeline_plan(images: dict, units: dict, skaf: dict, ci_hints: dict, repo: P
     if not lines:
         return extra, forced
     known = {image_basename(r) for r in images if image_basename(r)}
+    known0 = set(known)
     covered = {u.path for u in (match_image(b_, units, skaf, ci_hints, repo)[0] for b_ in known) if u}
     for pl in lines:
         for c in pl["cands"]:
@@ -1780,9 +1783,10 @@ def pipeline_plan(images: dict, units: dict, skaf: dict, ci_hints: dict, repo: P
         relp = lambda u: "" if not inside(u.path, repo) or u.path == repo.resolve() else u.path.relative_to(repo.resolve()).as_posix()
         apps = sorted([u for u in units.values() if u.app and not TESTLIKE_NAME.search(u.name)
                        and not testlike_path([x for x in relp(u).split("/") if x])], key=relp)
-        c = next((x for x in lines[0]["cands"] if image_basename(x)), None)
-        if len(apps) == 1 and c:
-            extra.setdefault(c, set()).add(f"{lines[0]['file']}:{lines[0]['line']}")
+        pick = next(((pl, c) for pl in lines for c in pl["cands"] if image_basename(c) and image_basename(c) not in known0), None)
+        if len(apps) == 1 and pick:
+            pl, c = pick
+            extra.setdefault(c, set()).add(f"{pl['file']}:{pl['line']}")
             forced[image_basename(c)] = apps[0]
     return extra, forced
 
