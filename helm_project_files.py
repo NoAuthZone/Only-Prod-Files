@@ -44,11 +44,11 @@ code that actually runs:
 Static analysis only: Helm templates are not executed; third-party libraries
 are not copied, only code from the repository.
 
-Version 1.7 - https://github.com/NoAuthZone/Only-Prod-Files
+Version 1.8 - https://github.com/NoAuthZone/Only-Prod-Files
 """
 from __future__ import annotations
 
-__version__ = "1.7"
+__version__ = "1.8"
 PROJECT_URL = "https://github.com/NoAuthZone/Only-Prod-Files"
 
 import argparse
@@ -1764,12 +1764,14 @@ def pipeline_plan(images: dict, units: dict, skaf: dict, ci_hints: dict, repo: P
     known = {image_basename(r) for r in images if image_basename(r)}
     known0 = set(known)
     covered = {u.path for u in (match_image(b_, units, skaf, ci_hints, repo)[0] for b_ in known) if u}
-    for pl in lines:
+    done = set()
+    for i, pl in enumerate(lines):
         for c in pl["cands"]:
             base = image_basename(c)
             if not base:
                 continue
             if base in known:
+                done.add(i)
                 break
             u = match_image(base, units, skaf, ci_hints, repo)[0]
             if u:
@@ -1777,17 +1779,28 @@ def pipeline_plan(images: dict, units: dict, skaf: dict, ci_hints: dict, repo: P
                     extra.setdefault(c, set()).add(f"{pl['file']}:{pl['line']}")
                     known.add(base)
                     covered.add(u.path)
+                done.add(i)
                 break
     own = any(image_basename(r) and match_image(image_basename(r), units, skaf, ci_hints, repo)[0] for r in list(images) + list(extra))
     if not own:
         relp = lambda u: "" if not inside(u.path, repo) or u.path == repo.resolve() else u.path.relative_to(repo.resolve()).as_posix()
         apps = sorted([u for u in units.values() if u.app and not TESTLIKE_NAME.search(u.name)
                        and not testlike_path([x for x in relp(u).split("/") if x])], key=relp)
-        pick = next(((pl, c) for pl in lines for c in pl["cands"] if image_basename(c) and image_basename(c) not in known0), None)
+        pick = next(((i, pl, c) for i, pl in enumerate(lines) for c in pl["cands"] if image_basename(c) and image_basename(c) not in known0), None)
         if len(apps) == 1 and pick:
-            pl, c = pick
+            i, pl, c = pick
             extra.setdefault(c, set()).add(f"{pl['file']}:{pl['line']}")
             forced[image_basename(c)] = apps[0]
+            known.add(image_basename(c))
+            done.add(i)
+    # every remaining pipeline line still gets an entry (without module) so the module can be chosen by hand
+    for i, pl in enumerate(lines):
+        if i in done:
+            continue
+        c = next((x for x in pl["cands"] if image_basename(x) and image_basename(x) not in known), None)
+        if c:
+            extra.setdefault(c, set()).add(f"{pl['file']}:{pl['line']}")
+            known.add(image_basename(c))
     return extra, forced
 
 

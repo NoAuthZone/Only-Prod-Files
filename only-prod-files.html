@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Only Prod Files 1.7 – rules, Helm analysis, log</title>
+<title>Only Prod Files 1.8 – rules, Helm analysis, log</title>
 <style>
 :root{--bg:#f7f7f5;--fg:#1d1d1b;--muted:#6b6b66;--card:#fff;--line:#e3e2dc;--accent:#2f5d8a;--accentfg:#fff;
 --ok:#2e7d4f;--okbg:#e6f3ea;--warn:#9a6200;--warnbg:#fbf0dc;--crit:#b3261e;--critbg:#fbe4e2;--info:#2f5d8a;--infobg:#e4edf6;--mark:#fff1a8}
@@ -109,13 +109,13 @@ details.helm-chart>summary{cursor:pointer;padding:4px 0}
 .loc:hover{color:var(--accent)}
 footer{color:var(--muted);font-size:12px;margin-top:24px}
 </style>
-<script>const APP_VERSION = "1.7", APP_URL = "https://github.com/NoAuthZone/Only-Prod-Files";</script>
+<script>const APP_VERSION = "1.8", APP_URL = "https://github.com/NoAuthZone/Only-Prod-Files";</script>
 <script>(function(){try{var t=localStorage.getItem('opf.theme');if(t==='light'||t==='dark')document.documentElement.setAttribute('data-theme',t);}catch(e){}})();</script>
 </head>
 <body>
 <div class="theme" role="group" aria-label="Theme"><button type="button" data-theme-set="auto" title="Follow system setting">Auto</button><button type="button" data-theme-set="light">Light</button><button type="button" data-theme-set="dark">Dark</button></div>
 <main>
-<h1>Only Prod Files <span class="ver">v1.7</span></h1>
+<h1>Only Prod Files <span class="ver">v1.8</span></h1>
 <p class="sub">Load a ZIP file or folder, apply rules, analyse Helm charts and create a cleaned ZIP. Everything runs locally in your browser. · <a href="https://github.com/NoAuthZone/Only-Prod-Files" target="_blank" rel="noopener noreferrer">GitHub</a></p>
 
 <section class="card">
@@ -225,7 +225,7 @@ footer{color:var(--muted);font-size:12px;margin-top:24px}
   </div>
 </div>
 
-<footer>Rules identical to <span class="mono">helm_project_files.py --rules</span> (export via "Export rules"). Files are only deleted after confirmation and only in the loaded folder.<br>Only Prod Files v1.7 · <a href="https://github.com/NoAuthZone/Only-Prod-Files" target="_blank" rel="noopener noreferrer">github.com/NoAuthZone/Only-Prod-Files</a></footer>
+<footer>Rules identical to <span class="mono">helm_project_files.py --rules</span> (export via "Export rules"). Files are only deleted after confirmation and only in the loaded folder.<br>Only Prod Files v1.8 · <a href="https://github.com/NoAuthZone/Only-Prod-Files" target="_blank" rel="noopener noreferrer">github.com/NoAuthZone/Only-Prod-Files</a></footer>
 </main>
 
 <script>
@@ -1445,18 +1445,25 @@ function pipelinePlan(H, units, skaf){
   if (!lines.length) return {extra, forced};
   const known = new Set([...H.images.keys()].map(imageBasename).filter(Boolean)), known0 = new Set(known);
   const covered = new Set([...known].map(b => matchImage(b, units, skaf, H.ciHints)[0]).filter(Boolean).map(u => u.path));
+  const done = new Set();
   for (const pl of lines) for (const c of pl.cands) {
     const base = imageBasename(c); if (!base) continue;
-    if (known.has(base)) break;
+    if (known.has(base)) { done.add(pl); break; }
     const u = matchImage(base, units, skaf, H.ciHints)[0];
-    if (u) { if (!covered.has(u.path)) { if (!extra.has(c)) extra.set(c, []); extra.get(c).push(pl.loc); known.add(base); covered.add(u.path); } break; }
+    if (u) { if (!covered.has(u.path)) { if (!extra.has(c)) extra.set(c, []); extra.get(c).push(pl.loc); known.add(base); covered.add(u.path); } done.add(pl); break; }
   }
   const own = [...H.images.keys()].concat([...extra.keys()]).some(r => { const b = imageBasename(r); return b && matchImage(b, units, skaf, H.ciHints)[0]; });
   if (!own) {
     const apps = [...units.values()].filter(u => u.app && !TESTLIKE_NAME.test(u.name) && !testlikePath((u.path || "").split("/").filter(Boolean))).sort((a, b) => cmp(a.path, b.path));
     let pick = null;
     for (const pl of lines) { const c = pl.cands.find(x => imageBasename(x) && !known0.has(imageBasename(x))); if (c) { pick = [pl, c]; break; } }
-    if (apps.length === 1 && pick) { const [pl, c] = pick; if (!extra.has(c)) extra.set(c, []); extra.get(c).push(pl.loc); forced.set(imageBasename(c), apps[0]); }
+    if (apps.length === 1 && pick) { const [pl, c] = pick; if (!extra.has(c)) extra.set(c, []); extra.get(c).push(pl.loc); forced.set(imageBasename(c), apps[0]); known.add(imageBasename(c)); done.add(pl); }
+  }
+  // every remaining pipeline line still gets an entry (without module) so the module can be chosen by hand
+  for (const pl of lines) {
+    if (done.has(pl)) continue;
+    const c = pl.cands.find(x => imageBasename(x) && !known.has(imageBasename(x)));
+    if (c) { if (!extra.has(c)) extra.set(c, []); extra.get(c).push(pl.loc); known.add(imageBasename(c)); }
   }
   return {extra, forced};
 }
@@ -1602,7 +1609,7 @@ function buildImageList(H, units){
     if (Object.prototype.hasOwnProperty.call(map, base)) { const t = map[base]; if (t === "-") { unit = null; how = null; } else if (units.has(t)) { unit = units.get(t); how = "manual"; } }
     const pair = unit ? base + "\u0000" + unit.path : null;
     if (pair && seenPairs.has(pair)) { const e = seenPairs.get(pair); e.variants.push(ref); e.allLocs.push(...locs); continue; }
-    const entry = {ref, base, locs, allLocs: [...locs], unit, how, auto, testlike: !!unit && TESTLIKE_NAME.test(base), variants: [], key: unit ? `${base}|${unit.path}` : ref};
+    const entry = {ref, base, locs, allLocs: [...locs], unit, how, auto, testlike: !!unit && TESTLIKE_NAME.test(base), variants: [], key: unit ? `${base}|${unit.path}` : ref, pipeline: pipe.extra.has(ref)};
     if (pair) seenPairs.set(pair, entry);
     H.imageList.push(entry);
   }
@@ -2070,27 +2077,38 @@ function locLink(where, label){
   return el("span", {class: "loc mono", title: "View file", onclick: () => showFile(where.file, where.line)}, t);
 }
 /* ---------- diagnostics: why an image was (not) found ---------- */
+function pipelineOf(H, l){   // image entry created for an image line that the pipeline sets
+  return (H.imageList || []).find(e => e.pipeline && e.allLocs.some(x => x.file === l.file && x.line === l.line)) || null;
+}
 function imageLinesSection(H){
-  const lines = H.imageLines || [], bad = lines.filter(l => !l.result);
+  const lines = H.imageLines || [], bad = lines.filter(l => !l.result && !(pipelineOf(H, l) || {}).unit);
   return det("sec:imglines", bad.length > 0 && !H.imageList.some(e => e.unit), [el("b", {text: "Image lines in templates"}), " ",
       badge(`${lines.length - bad.length} resolved`, "b-ok"), " ", bad.length ? badge(`${bad.length} not resolved`, "b-warn") : null],
-    el("p", {class: "hint", text: "Every image: line of the chart templates and what the tool made of it. 'not resolved' means the name comes from somewhere the tool cannot see (e.g. a CI variable) or from a pattern it does not understand yet – use 'Module (code to load)' in All images, or send the diagnostics."}),
+    el("p", {class: "hint", text: "Every image: line of the chart templates and what the tool made of it. 'set by pipeline' means the image name is not in the repository (the CI/CD pipeline sets it) – the line is mapped via container name, chart name or the only application; if that is not unique, choose the module once under 'Module (code to load)' in All images. 'not resolved' means a pattern the tool does not understand yet – please send the diagnostics."}),
     el("div", {class: "row"}, el("button", {type: "button", text: "Copy diagnostics", title: "Text summary of charts, image lines, CI files and values keys – check it and anonymise before sending", onclick: async () => {
       const text = imageDiagnostics(H), ok = await copyText(text);
       logEvent(ok ? "Image diagnostics copied to the clipboard" : "Image diagnostics could not be copied – written to the browser console");
       if (!ok) { console.log(text); alert("Copy failed. The diagnostics are in the browser console (F12)."); }
       else alert("Image diagnostics copied to the clipboard. Please check and anonymise before sending.");
     }})),
-    hTable(["Status", "Chart", "Location", "Line", "Result"], [...bad, ...lines.filter(l => l.result)].map(l => [
-      l.result ? badge(l.kind === "template" ? "resolved" : "found", "b-ok") : badge("not resolved", "b-warn"), l.chart,
-      locLink({file: l.file, line: l.line}), el("span", {class: "mono small", text: l.raw}), el("span", {class: "mono", text: l.result || "—"})]), "No image lines in the templates."));
+    hTable(["Status", "Chart", "Location", "Line", "Result"], [...bad, ...lines.filter(l => !bad.includes(l))].map(l => {
+      const pe = pipelineOf(H, l);
+      const st = pe && pe.unit ? badge("set by pipeline", "b-ok") : pe ? badge("set by pipeline – choose module", "b-warn") : l.result ? badge(l.kind === "template" ? "resolved" : "found", "b-ok") : badge("not resolved", "b-warn");
+      const res = pe ? (pe.unit ? `${l.result ? l.result + " (placeholder) · " : ""}module ${pe.unit.path || "(root)"} (${pe.how})` : "choose the module in All images") : (l.result || "—");
+      return [st, l.chart, locLink({file: l.file, line: l.line}), el("span", {class: "mono small", text: l.raw}), el("span", {class: "mono", text: res})];
+    }), "No image lines in the templates."));
 }
 function imageDiagnostics(H){
   const out = [`Only Prod Files ${APP_VERSION} – image diagnostics`, `Source: ${sourceName()} · ${state.files.length} files · skip list: ${[...skipSet()].join(", ")}`, ""];
   out.push(`Charts (${H.charts.length}):`); for (const c of H.charts) out.push(`  ${c.name}  (${c.dir})`);
   const lines = H.imageLines || [];
   out.push("", `Image lines in templates (${lines.length}, ${lines.filter(l => !l.result).length} not resolved):`);
-  for (const l of [...lines].sort((a, b) => (a.result ? 1 : 0) - (b.result ? 1 : 0) || cmp(a.file, b.file) || a.line - b.line)) out.push(`  [${l.result ? "ok" : "NOT RESOLVED"}] ${l.file}:${l.line}  ${l.raw}${l.result ? "  =>  " + l.result : ""}`);
+  for (const l of [...lines].sort((a, b) => (a.result ? 1 : 0) - (b.result ? 1 : 0) || cmp(a.file, b.file) || a.line - b.line)) {
+    const pe = pipelineOf(H, l);
+    out.push(`  [${pe ? (pe.unit ? "PIPELINE -> " + (pe.unit.path || "(root)") + " (" + pe.how + ")" : "PIPELINE, no module") : l.result ? "ok" : "NOT RESOLVED"}] ${l.file}:${l.line}  ${l.raw}${l.result ? "  =>  " + l.result : ""}`);
+  }
+  const apps = H.units ? [...H.units.values()].filter(u => u.app).map(u => u.path || "(root)").sort(cmp) : [];
+  out.push(`Applications in the repository (Dockerfile / jib / Spring Boot / Quarkus / application / war): ${apps.length ? apps.join(", ") : "none"}`);
   out.push("", "values keys that contain 'image':");
   for (const c of H.charts) for (const v of c.valuesData || []) {
     const keys = [];
@@ -2407,7 +2425,7 @@ function renderHelm(){
       el("p", {class: "hint", text: "Tick what is taken over. Use the module list to load the code for an image without a source (or to correct a mapping): the module and its internal dependencies become prod."}),
       hTable(["taken over", "Image", "Module (code to load)", "Mapping", "Location"], H.imageList.map(i => [selBox("img:" + i.key, [], {logName: "image " + i.ref, title: i.active || !selOn("img:" + i.key) ? "" : "all sources of this image are deselected"}),
         el("span", {class: "mono", text: i.ref}), moduleSelect(H, i),
-        i.unit ? badge(i.how, i.how === "manual" ? "b-info" : i.how.startsWith("fuzzy") ? "b-warn" : "b-ok") : badge("no source"),
+        i.unit ? badge(i.how, i.how === "manual" ? "b-info" : i.how.startsWith("fuzzy") ? "b-warn" : "b-ok") : i.pipeline ? badge("set by pipeline – choose module", "b-warn") : badge("no source"),
         el("span", {}, ...i.locs.slice(0, 2).map((l, k) => [k ? el("br") : null, locLink({file: l.file, line: l.line})]), !i.active && selOn("img:" + i.key) ? [" ", badge("source deselected", "b-keep")] : null)]))),
     imageLinesSection(H),
     det("sec:paths", false, [el("b", {text: "Paths in the container"}), " ", badge(`${H.fs.size} filesystem · ${H.urls.size} URL`, "b-keep"), sens ? [" ", badge(`${sens} sensitive`, "b-crit")] : null],
