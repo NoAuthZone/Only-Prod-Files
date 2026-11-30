@@ -44,11 +44,11 @@ code that actually runs:
 Static analysis only: Helm templates are not executed; third-party libraries
 are not copied, only code from the repository.
 
-Version 1.8 - https://github.com/NoAuthZone/Only-Prod-Files
+Version 1.9 - https://github.com/NoAuthZone/Only-Prod-Files
 """
 from __future__ import annotations
 
-__version__ = "1.8"
+__version__ = "1.9"
 PROJECT_URL = "https://github.com/NoAuthZone/Only-Prod-Files"
 
 import argparse
@@ -1621,6 +1621,8 @@ class Unit:
         self.parent: tuple[str, str] | None = None
         self.groot: Path | None = None   # Gradle: directory of settings.gradle
         self.app = False                 # builds a runnable application (Dockerfile, jib, Spring Boot, Quarkus, application/war)
+        self.main = False                # has a main class / @SpringBootApplication in src/main
+        self.fw = False                  # ... with a framework start class (@SpringBootApplication, @QuarkusMain, @MicronautApplication)
         self.aliases: set[str] = {name.lower()}
 
 
@@ -1721,13 +1723,104 @@ def index_units(repo: Path, skip: set[Path]) -> dict[Path, Unit]:
             app = any((u.path / bf).is_file() and APP_GRADLE.search((u.path / bf).read_text(encoding="utf-8", errors="replace"))
                       for bf in ("build.gradle", "build.gradle.kts"))
         u.app = app
+    # Spring Boot / jib / Quarkus plugin declared in a parent pom (<build><plugins>, not pluginManagement) is inherited
+    relu = lambda u: "" if u.path == repo.resolve() else (u.path.relative_to(repo.resolve()).as_posix() if inside(u.path, repo) else str(u.path))
+    ordered = sorted(units.values(), key=relu)
+    by_a: dict = {}
+    for u in ordered:
+        if u.kind == "maven" and u.name not in by_a:
+            by_a[u.name] = u
+    for u in ordered:
+        if u.kind != "maven" or u.app or u.packaging == "pom":
+            continue
+        p_, n = u.parent, 0
+        while p_ and n < 6:
+            n += 1
+            pu = by_a.get(p_[1])
+            if not pu or pu is u:
+                break
+            try:
+                raw = (pu.path / "pom.xml").read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                break
+            raw = re.sub(r"<pluginManagement>[\s\S]*?</pluginManagement>", "", raw)
+            if APP_PLUGIN.search(raw):
+                u.app = True
+                break
+            p_ = pu.parent
     return units
 
 
 APP_POM = re.compile(r"jib-maven-plugin|spring-boot-maven-plugin|quarkus-maven-plugin|<packaging>\s*war\s*<")
 APP_GRADLE = re.compile(r"""org\.springframework\.boot|com\.google\.cloud\.tools\.jib|io\.quarkus|["']application["']|^\s*application\s*$|\bapplication\s*\{|["']war["']|^\s*war\s*$""", re.M)
 PIPELINE_LINES: list = []
-PLACEHOLDER_IMAGES = {"nginx"}   # "helm create" default - the pipeline sets the real image   # unresolved image lines: {"file", "line", "cands"}
+PLACEHOLDER_IMAGES = {"nginx"}
+APP_PLUGIN = re.compile(r"jib-maven-plugin|spring-boot-maven-plugin|quarkus-maven-plugin")
+MAIN_RX = re.compile(r"@SpringBootApplication|@QuarkusMain|@MicronautApplication|\bstatic\s+void\s+main\s*\(|^\s*fun\s+main\s*\(", re.M)
+FW_MAIN_RX = re.compile(r"@SpringBootApplication|@QuarkusMain|@MicronautApplication")
+
+
+def _unit_rel(u, repo: Path) -> str:
+    r = repo.resolve()
+    if u.path == r:
+        return ""
+    return u.path.relative_to(r).as_posix() if inside(u.path, repo) else str(u.path)
+
+
+def mark_main_classes(units: dict, repo: Path, skip: set) -> None:
+    """Module has a main class / @SpringBootApplication in src/main (same as markMainClasses in the browser)."""
+    files = sorted(f.relative_to(repo).as_posix() for f in walk_files(repo, skip) if f.is_file())
+    dirs = [_unit_rel(u, repo) for u in units.values()]
+    for u in sorted(units.values(), key=lambda x: _unit_rel(x, repo)):
+        u.main = False
+        u.fw = False
+        if u.kind not in ("maven", "gradle") or u.packaging == "pom":
+            continue
+        up = _unit_rel(u, repo)
+        pre = (up + "/" if up else "") + "src/main/"
+        children = [d for d in dirs if d != up and (d != "" if up == "" else d.startswith(up + "/"))]
+        srcs = [f for f in files if f.startswith(pre) and re.search(r"\.(java|kt|groovy|scala)$", f)
+                and not any(f.startswith(c + "/") for c in children)][:400]
+        for f in srcs:
+            try:
+                t = (repo / f).read_bytes()[:1048576].decode("utf-8", errors="replace")
+            except OSError:
+                continue
+            if MAIN_RX.search(t):
+                u.main = True
+                if FW_MAIN_RX.search(t):
+                    u.fw = True
+                    break
+
+
+def _app_ok(u, repo) -> bool:
+    return not TESTLIKE_NAME.search(u.name) and not testlike_path([x for x in _unit_rel(u, repo).split("/") if x]) and u.packaging != "pom"
+
+
+def pick_app(units: dict, repo: Path):
+    cands = sorted([u for u in units.values() if _app_ok(u, repo) and (u.app or u.main)], key=lambda x: _unit_rel(x, repo))
+    strong = [u for u in cands if u.app]
+    pool = strong or cands
+    if len(pool) > 1 and any(u.fw for u in pool):   # framework start class wins over a plain main()
+        pool = [u for u in pool if u.fw]
+    if len(pool) > 1:   # a module other (non-test) modules depend on is a library
+        ref = {str(d[1]).split(":")[-1] for u in units.values() if _app_ok(u, repo) or u.packaging == "pom" for d in u.deps}
+        leaves = [u for u in pool if u.name not in ref]
+        if leaves:
+            pool = leaves
+    return pool[0] if len(pool) == 1 else None
+
+
+def contains_unit(base: str, units: dict, repo: Path):
+    if len(base) < 4:
+        return None
+    hits = [u for u in units.values() if u.kind in ("maven", "gradle") and _app_ok(u, repo)
+            and any(len(n) >= 4 and (base in n or n in base) for n in (u.name.lower(), _unit_rel(u, repo).split("/")[-1].lower()))]
+    if len(hits) > 1:
+        fw = [u for u in hits if u.fw]
+        if len(fw) == 1:
+            return fw[0]
+    return hits[0] if len(hits) == 1 else None   # "helm create" default - the pipeline sets the real image   # unresolved image lines: {"file", "line", "cands"}
 
 
 def container_name(text: str, idx: int) -> str:
@@ -1774,23 +1867,27 @@ def pipeline_plan(images: dict, units: dict, skaf: dict, ci_hints: dict, repo: P
                 done.add(i)
                 break
             u = match_image(base, units, skaf, ci_hints, repo)[0]
+            how = None
+            if not u:
+                u = contains_unit(base, units, repo)
+                how = "pipeline · name contains" if u else None
             if u:
                 if u.path not in covered:
                     extra.setdefault(c, set()).add(f"{pl['file']}:{pl['line']}")
+                    if how:
+                        forced[base] = (u, how)
                     known.add(base)
                     covered.add(u.path)
                 done.add(i)
                 break
-    own = any(image_basename(r) and match_image(image_basename(r), units, skaf, ci_hints, repo)[0] for r in list(images) + list(extra))
+    own = bool(forced) or any(image_basename(r) and match_image(image_basename(r), units, skaf, ci_hints, repo)[0] for r in list(images) + list(extra))
     if not own:
-        relp = lambda u: "" if not inside(u.path, repo) or u.path == repo.resolve() else u.path.relative_to(repo.resolve()).as_posix()
-        apps = sorted([u for u in units.values() if u.app and not TESTLIKE_NAME.search(u.name)
-                       and not testlike_path([x for x in relp(u).split("/") if x])], key=relp)
+        app = pick_app(units, repo)
         pick = next(((i, pl, c) for i, pl in enumerate(lines) for c in pl["cands"] if image_basename(c) and image_basename(c) not in known0), None)
-        if len(apps) == 1 and pick:
+        if app and pick:
             i, pl, c = pick
             extra.setdefault(c, set()).add(f"{pl['file']}:{pl['line']}")
-            forced[image_basename(c)] = apps[0]
+            forced[image_basename(c)] = (app, "pipeline (only app)")
             known.add(image_basename(c))
             done.add(i)
     # every remaining pipeline line still gets an entry (without module) so the module can be chosen by hand
@@ -2031,6 +2128,8 @@ def run_prod_code(repo: Path, out: Path, charts: list[Path], rel, args, skip: se
             images.setdefault(ref, set()).update(TPL_CANDIDATES[ref])
     units = index_units(repo, skip)
     skaf = skaffold_map(repo, skip)
+    if PIPELINE_LINES:
+        mark_main_classes(units, repo, skip)
 
     matched, external, start = [], [], []
     seen_pairs = {}
@@ -2044,7 +2143,7 @@ def run_prod_code(repo: Path, out: Path, charts: list[Path], rel, args, skip: se
             continue
         unit, how = match_image(base, units, skaf, ci_hints, repo)
         if base in pipe_forced:
-            unit, how = pipe_forced[base], "pipeline (only app)"
+            unit, how = pipe_forced[base]
         elif ref in pipe_extra and unit:
             how = "pipeline · " + how
         if unit:
@@ -2539,7 +2638,7 @@ def _de_match(how: str) -> str:
     how = str(how)
     m = re.match(r"pipeline · (.*)$", how)
     if m:
-        return "pipeline · " + _de_match(m.group(1))
+        return "pipeline · " + ("name contains" if m.group(1) == "name contains" else _de_match(m.group(1)))
     return {"name": "Name", "name (suffix)": "Name (without suffix)", "skaffold": "Skaffold", "ci": "CI"}.get(how, how)
 
 

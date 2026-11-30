@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Only Prod Files 1.8 – rules, Helm analysis, log</title>
+<title>Only Prod Files 1.9 – rules, Helm analysis, log</title>
 <style>
 :root{--bg:#f7f7f5;--fg:#1d1d1b;--muted:#6b6b66;--card:#fff;--line:#e3e2dc;--accent:#2f5d8a;--accentfg:#fff;
 --ok:#2e7d4f;--okbg:#e6f3ea;--warn:#9a6200;--warnbg:#fbf0dc;--crit:#b3261e;--critbg:#fbe4e2;--info:#2f5d8a;--infobg:#e4edf6;--mark:#fff1a8}
@@ -109,13 +109,13 @@ details.helm-chart>summary{cursor:pointer;padding:4px 0}
 .loc:hover{color:var(--accent)}
 footer{color:var(--muted);font-size:12px;margin-top:24px}
 </style>
-<script>const APP_VERSION = "1.8", APP_URL = "https://github.com/NoAuthZone/Only-Prod-Files";</script>
+<script>const APP_VERSION = "1.9", APP_URL = "https://github.com/NoAuthZone/Only-Prod-Files";</script>
 <script>(function(){try{var t=localStorage.getItem('opf.theme');if(t==='light'||t==='dark')document.documentElement.setAttribute('data-theme',t);}catch(e){}})();</script>
 </head>
 <body>
 <div class="theme" role="group" aria-label="Theme"><button type="button" data-theme-set="auto" title="Follow system setting">Auto</button><button type="button" data-theme-set="light">Light</button><button type="button" data-theme-set="dark">Dark</button></div>
 <main>
-<h1>Only Prod Files <span class="ver">v1.8</span></h1>
+<h1>Only Prod Files <span class="ver">v1.9</span></h1>
 <p class="sub">Load a ZIP file or folder, apply rules, analyse Helm charts and create a cleaned ZIP. Everything runs locally in your browser. · <a href="https://github.com/NoAuthZone/Only-Prod-Files" target="_blank" rel="noopener noreferrer">GitHub</a></p>
 
 <section class="card">
@@ -225,7 +225,7 @@ footer{color:var(--muted);font-size:12px;margin-top:24px}
   </div>
 </div>
 
-<footer>Rules identical to <span class="mono">helm_project_files.py --rules</span> (export via "Export rules"). Files are only deleted after confirmation and only in the loaded folder.<br>Only Prod Files v1.8 · <a href="https://github.com/NoAuthZone/Only-Prod-Files" target="_blank" rel="noopener noreferrer">github.com/NoAuthZone/Only-Prod-Files</a></footer>
+<footer>Rules identical to <span class="mono">helm_project_files.py --rules</span> (export via "Export rules"). Files are only deleted after confirmation and only in the loaded folder.<br>Only Prod Files v1.9 · <a href="https://github.com/NoAuthZone/Only-Prod-Files" target="_blank" rel="noopener noreferrer">github.com/NoAuthZone/Only-Prod-Files</a></footer>
 </main>
 
 <script>
@@ -1414,6 +1414,19 @@ async function indexUnits(files){
     if (!app && u.kind === "gradle") for (const bf of ["build.gradle", "build.gradle.kts"]) if (state.byPath.has(join(u.path, bf)) && APP_GRADLE.test(await readText(join(u.path, bf)) || "")) app = true;
     u.app = app;
   }
+  // Spring Boot / jib / Quarkus plugin declared in a parent pom (<build><plugins>, not pluginManagement) is inherited
+  const byA = new Map();
+  for (const u of [...units.values()].sort((a, b) => cmp(a.path, b.path))) if (u.kind === "maven" && !byA.has(u.name)) byA.set(u.name, u);
+  for (const u of [...units.values()].sort((a, b) => cmp(a.path, b.path))) {
+    if (u.kind !== "maven" || u.app || u.packaging === "pom") continue;
+    let p = u.parent, n = 0;
+    while (p && n++ < 6) {
+      const pu = byA.get(p[1]); if (!pu || pu === u) break;
+      const raw = (await readText(join(pu.path, "pom.xml"), 4 * 1048576) || "").replace(/<pluginManagement>[\s\S]*?<\/pluginManagement>/g, "");
+      if (APP_PLUGIN.test(raw)) { u.app = true; break; }
+      p = pu.parent;
+    }
+  }
   return units;
 }
 
@@ -1436,7 +1449,41 @@ async function skaffoldMap(files){
   return out;
 }
 
-const PLACEHOLDER_IMAGES = new Set(["nginx"]);   // "helm create" default – the pipeline sets the real image
+const PLACEHOLDER_IMAGES = new Set(["nginx"]);
+const APP_PLUGIN = /jib-maven-plugin|spring-boot-maven-plugin|quarkus-maven-plugin/;
+const MAIN_RX = /@SpringBootApplication|@QuarkusMain|@MicronautApplication|\bstatic\s+void\s+main\s*\(|^\s*fun\s+main\s*\(/m;
+const FW_MAIN_RX = /@SpringBootApplication|@QuarkusMain|@MicronautApplication/;
+async function markMainClasses(units, files){   // module has a main class / @SpringBootApplication in src/main
+  const dirs = [...units.keys()];
+  for (const u of [...units.values()].sort((a, b) => cmp(a.path, b.path))) {
+    u.main = false; u.fw = false;
+    if (!(u.kind === "maven" || u.kind === "gradle") || u.packaging === "pom") continue;
+    const pre = (u.path ? u.path + "/" : "") + "src/main/";
+    const children = dirs.filter(d => d !== u.path && (u.path === "" ? d !== "" : d.startsWith(u.path + "/")));
+    const srcs = files.filter(f => f.startsWith(pre) && /\.(java|kt|groovy|scala)$/.test(f) && !children.some(c => f.startsWith(c + "/"))).slice(0, 400);
+    for (const f of srcs) { const t = await readText(f, 1048576) || ""; if (MAIN_RX.test(t)) { u.main = true; if (FW_MAIN_RX.test(t)) { u.fw = true; break; } } }
+  }
+}
+function appOk(u){ return !TESTLIKE_NAME.test(u.name) && !testlikePath((u.path || "").split("/").filter(Boolean)) && u.packaging !== "pom"; }
+function pickApp(units){   // the one application of the repository, or null
+  const cands = [...units.values()].filter(u => appOk(u) && (u.app || u.main)).sort((a, b) => cmp(a.path, b.path));
+  const strong = cands.filter(u => u.app);
+  let pool = strong.length ? strong : cands;
+  if (pool.length > 1 && pool.some(u => u.fw)) pool = pool.filter(u => u.fw);   // Spring Boot / Quarkus / Micronaut start class wins over a plain main()
+  if (pool.length > 1) {   // a module other (non-test) modules depend on is a library
+    const ref = new Set(); for (const u of units.values()) if (appOk(u) || u.packaging === "pom") for (const d of u.deps) ref.add(String(d[1]).split(":").pop());
+    const leaves = pool.filter(u => !ref.has(u.name));
+    if (leaves.length) pool = leaves;
+  }
+  return pool.length === 1 ? pool[0] : null;
+}
+function containsUnit(base, units){   // chart/container name contained in exactly one module name (or the other way round)
+  if (base.length < 4) return null;
+  const hits = [...units.values()].filter(u => (u.kind === "maven" || u.kind === "gradle") && appOk(u) &&
+    [u.name.toLowerCase(), baseName(u.path).toLowerCase()].some(n => n.length >= 4 && (n.includes(base) || base.includes(n))));
+  if (hits.length > 1) { const fw = hits.filter(u => u.fw); if (fw.length === 1) return fw[0]; }
+  return hits.length === 1 ? hits[0] : null;
+}   // "helm create" default – the pipeline sets the real image
 const APP_POM = /jib-maven-plugin|spring-boot-maven-plugin|quarkus-maven-plugin|<packaging>\s*war\s*</;
 const APP_GRADLE = /org\.springframework\.boot|com\.google\.cloud\.tools\.jib|io\.quarkus|["']application["']|^\s*application\s*$|\bapplication\s*\{|["']war["']|^\s*war\s*$/m;
 /* images that only the pipeline knows: unresolved image lines → container / chart name → module; or the only application of the repo */
@@ -1449,15 +1496,16 @@ function pipelinePlan(H, units, skaf){
   for (const pl of lines) for (const c of pl.cands) {
     const base = imageBasename(c); if (!base) continue;
     if (known.has(base)) { done.add(pl); break; }
-    const u = matchImage(base, units, skaf, H.ciHints)[0];
-    if (u) { if (!covered.has(u.path)) { if (!extra.has(c)) extra.set(c, []); extra.get(c).push(pl.loc); known.add(base); covered.add(u.path); } done.add(pl); break; }
+    let u = matchImage(base, units, skaf, H.ciHints)[0], how = null;
+    if (!u) { u = containsUnit(base, units); if (u) how = "pipeline · name contains"; }
+    if (u) { if (!covered.has(u.path)) { if (!extra.has(c)) extra.set(c, []); extra.get(c).push(pl.loc); if (how) forced.set(base, [u, how]); known.add(base); covered.add(u.path); } done.add(pl); break; }
   }
-  const own = [...H.images.keys()].concat([...extra.keys()]).some(r => { const b = imageBasename(r); return b && matchImage(b, units, skaf, H.ciHints)[0]; });
+  const own = forced.size > 0 || [...H.images.keys()].concat([...extra.keys()]).some(r => { const b = imageBasename(r); return b && matchImage(b, units, skaf, H.ciHints)[0]; });
   if (!own) {
-    const apps = [...units.values()].filter(u => u.app && !TESTLIKE_NAME.test(u.name) && !testlikePath((u.path || "").split("/").filter(Boolean))).sort((a, b) => cmp(a.path, b.path));
+    const app = pickApp(units);
     let pick = null;
     for (const pl of lines) { const c = pl.cands.find(x => imageBasename(x) && !known0.has(imageBasename(x))); if (c) { pick = [pl, c]; break; } }
-    if (apps.length === 1 && pick) { const [pl, c] = pick; if (!extra.has(c)) extra.set(c, []); extra.get(c).push(pl.loc); forced.set(imageBasename(c), apps[0]); known.add(imageBasename(c)); done.add(pl); }
+    if (app && pick) { const [pl, c] = pick; if (!extra.has(c)) extra.set(c, []); extra.get(c).push(pl.loc); forced.set(imageBasename(c), [app, "pipeline (only app)"]); known.add(imageBasename(c)); done.add(pl); }
   }
   // every remaining pipeline line still gets an entry (without module) so the module can be chosen by hand
   for (const pl of lines) {
@@ -1586,6 +1634,7 @@ async function analyseProd(H){
   const files = state.files.map(f => f.path).sort(cmp);
   const units = await indexUnits(files), skaf = await skaffoldMap(files);
   H.skaf = skaf;
+  if ((H.pipelineLines || []).length) await markMainClasses(units, files);
   buildImageList(H, units);
   H.units = units; H.allFiles = files; H.unitFiles = new Map(); H.unitStats = new Map();
   computeSel(H);
@@ -1602,7 +1651,7 @@ function buildImageList(H, units){
   for (const [ref, locs] of [...H.images.entries(), ...pipe.extra.entries()].sort((a, b) => cmp(a[0], b[0]))) {
     const base = imageBasename(ref); if (!base) continue;
     let auto = matchImage(base, units, skaf, H.ciHints);
-    if (pipe.forced.has(base)) auto = [pipe.forced.get(base), "pipeline (only app)"];
+    if (pipe.forced.has(base)) auto = [...pipe.forced.get(base)];
     else if (pipe.extra.has(ref) && auto[0]) auto = [auto[0], "pipeline · " + auto[1]];
     if (auto[0] && !units.has(auto[0].path)) units.set(auto[0].path, auto[0]);
     let [unit, how] = auto;
@@ -2107,8 +2156,8 @@ function imageDiagnostics(H){
     const pe = pipelineOf(H, l);
     out.push(`  [${pe ? (pe.unit ? "PIPELINE -> " + (pe.unit.path || "(root)") + " (" + pe.how + ")" : "PIPELINE, no module") : l.result ? "ok" : "NOT RESOLVED"}] ${l.file}:${l.line}  ${l.raw}${l.result ? "  =>  " + l.result : ""}`);
   }
-  const apps = H.units ? [...H.units.values()].filter(u => u.app).map(u => u.path || "(root)").sort(cmp) : [];
-  out.push(`Applications in the repository (Dockerfile / jib / Spring Boot / Quarkus / application / war): ${apps.length ? apps.join(", ") : "none"}`);
+  const apps = H.units ? [...H.units.values()].filter(u => u.app || u.main).map(u => (u.path || "(root)") + (u.app ? "" : " (main class)")).sort(cmp) : [];
+  out.push(`Applications in the repository (Dockerfile / jib / Spring Boot / Quarkus / application / war / main class): ${apps.length ? apps.join(", ") : "none"}`);
   out.push("", "values keys that contain 'image':");
   for (const c of H.charts) for (const v of c.valuesData || []) {
     const keys = [];
