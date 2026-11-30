@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Only Prod Files 1.4 – rules, Helm analysis, log</title>
+<title>Only Prod Files 1.5 – rules, Helm analysis, log</title>
 <style>
 :root{--bg:#f7f7f5;--fg:#1d1d1b;--muted:#6b6b66;--card:#fff;--line:#e3e2dc;--accent:#2f5d8a;--accentfg:#fff;
 --ok:#2e7d4f;--okbg:#e6f3ea;--warn:#9a6200;--warnbg:#fbf0dc;--crit:#b3261e;--critbg:#fbe4e2;--info:#2f5d8a;--infobg:#e4edf6;--mark:#fff1a8}
@@ -109,13 +109,13 @@ details.helm-chart>summary{cursor:pointer;padding:4px 0}
 .loc:hover{color:var(--accent)}
 footer{color:var(--muted);font-size:12px;margin-top:24px}
 </style>
-<script>const APP_VERSION = "1.4", APP_URL = "https://github.com/NoAuthZone/Only-Prod-Files";</script>
+<script>const APP_VERSION = "1.5", APP_URL = "https://github.com/NoAuthZone/Only-Prod-Files";</script>
 <script>(function(){try{var t=localStorage.getItem('opf.theme');if(t==='light'||t==='dark')document.documentElement.setAttribute('data-theme',t);}catch(e){}})();</script>
 </head>
 <body>
 <div class="theme" role="group" aria-label="Theme"><button type="button" data-theme-set="auto" title="Follow system setting">Auto</button><button type="button" data-theme-set="light">Light</button><button type="button" data-theme-set="dark">Dark</button></div>
 <main>
-<h1>Only Prod Files <span class="ver">v1.4</span></h1>
+<h1>Only Prod Files <span class="ver">v1.5</span></h1>
 <p class="sub">Load a ZIP file or folder, apply rules, analyse Helm charts and create a cleaned ZIP. Everything runs locally in your browser. · <a href="https://github.com/NoAuthZone/Only-Prod-Files" target="_blank" rel="noopener noreferrer">GitHub</a></p>
 
 <section class="card">
@@ -225,7 +225,7 @@ footer{color:var(--muted);font-size:12px;margin-top:24px}
   </div>
 </div>
 
-<footer>Rules identical to <span class="mono">helm_project_files.py --rules</span> (export via "Export rules"). Files are only deleted after confirmation and only in the loaded folder.<br>Only Prod Files v1.4 · <a href="https://github.com/NoAuthZone/Only-Prod-Files" target="_blank" rel="noopener noreferrer">github.com/NoAuthZone/Only-Prod-Files</a></footer>
+<footer>Rules identical to <span class="mono">helm_project_files.py --rules</span> (export via "Export rules"). Files are only deleted after confirmation and only in the loaded folder.<br>Only Prod Files v1.5 · <a href="https://github.com/NoAuthZone/Only-Prod-Files" target="_blank" rel="noopener noreferrer">github.com/NoAuthZone/Only-Prod-Files</a></footer>
 </main>
 
 <script>
@@ -690,10 +690,65 @@ function tplSplit(src, sepIsPipe){
   if (sepIsPipe || cur) out.push(cur.trim());
   return out.filter(x => x !== "" || sepIsPipe);
 }
-function tplLookup(values, key){
+function tplLookupRaw(values, key){
   let n = values;
-  for (const k of key.split(".")) { if (!n || typeof n !== "object" || Array.isArray(n) || !Object.prototype.hasOwnProperty.call(n, k)) return ""; n = n[k]; }
-  return n === null || n === undefined || typeof n === "object" ? "" : String(n);
+  if (key === "") return n;
+  for (const k of key.split(".")) { if (!n || typeof n !== "object" || Array.isArray(n) || !Object.prototype.hasOwnProperty.call(n, k)) return undefined; n = n[k]; }
+  return n;
+}
+function tplScalar(n){ return typeof n === "boolean" ? (n ? "true" : "false") : String(n); }
+function tplCompose(o){   // image map {registry, repository|repo|name|image, tag} → "registry/repository:tag"
+  if (!o || typeof o !== "object" || Array.isArray(o)) return "";
+  let repo = "";
+  for (const k of ["repository", "repo", "name", "image"]) if (typeof o[k] === "string" && o[k]) { repo = o[k]; break; }
+  if (!repo) return "";
+  const reg = typeof o.registry === "string" ? o.registry : "", tag = typeof o.tag === "string" || typeof o.tag === "number" ? tplScalar(o.tag) : "";
+  return (reg ? reg + "/" : "") + repo + (tag ? ":" + tag : "");
+}
+function tplLookup(values, key){
+  const n = tplLookupRaw(values, key);
+  if (n === null || n === undefined) return "";
+  if (typeof n === "object") return tplCompose(n);
+  return tplScalar(n);
+}
+const tplJoin = (a, b) => a && b ? a + "." + b : (a || b);
+function tplPathOf(tok, ctx){   // values path a token stands for (.Values.x, $.Values.x, .x inside with, $var.x), else null
+  if (!tok) return null;
+  const v = /^\$([A-Za-z_]\w*)((?:\.[\w-]+)*)$/.exec(tok);
+  if (v) { const x = ctx.vars && ctx.vars.get(v[1]); return x && x.path !== null && x.path !== undefined ? tplJoin(x.path, v[2].slice(1)) : null; }
+  if (tok[0] === "(" && tok[tok.length - 1] === ")") { const t = tplSplit(tok.slice(1, -1).trim(), false); return t.length === 1 ? tplPathOf(t[0], ctx) : null; }
+  const t = tok.replace(/^\$(?=\.)/, "");
+  if (t === ".Values") return "";
+  if (t.startsWith(".Values.")) return t.slice(8);
+  const dot = ctx.dot === undefined ? null : ctx.dot;
+  if (t === ".") return dot;
+  if (/^\.[A-Za-z_]/.test(t) && !/^\.(Values|Chart|Release|Capabilities|Files|Template)\b/.test(t) && dot !== null) return tplJoin(dot, t.slice(1));
+  return null;
+}
+function tplImageArg(arg, ctx){   // include "x.image" (dict "imageRoot" .Values.image …) / include "x.image" .Values.backend.image
+  const cands = [];
+  if (arg[0] === "(" && arg[arg.length - 1] === ")") { const t = tplSplit(arg.slice(1, -1).trim(), false); if (t[0] === "dict") { for (let i = 2; i < t.length; i += 2) cands.push(t[i]); } else if (t.length === 1) cands.push(t[0]); }
+  else cands.push(arg);
+  for (const c of cands) { const p = tplPathOf(c, ctx); if (p !== null) { const r = tplCompose(tplLookupRaw(ctx.values, p)); if (r) return r; } }
+  return "";
+}
+function tplMerge(a, b){
+  if (!a || typeof a !== "object" || Array.isArray(a) || !b || typeof b !== "object" || Array.isArray(b)) return b === undefined ? a : b;
+  const out = {...a};
+  for (const [k, v] of Object.entries(b)) out[k] = Object.prototype.hasOwnProperty.call(out, k) ? tplMerge(out[k], v) : v;
+  return out;
+}
+function tplVarsBefore(text, idx, ctx){   // {{ $x := … }} assignments above the image line
+  const vars = new Map();
+  for (const m of text.slice(0, idx).matchAll(/\{\{-?([\s\S]*?)-?\}\}/g)) { const inner = m[1].trim(); if (/^\$[A-Za-z_]\w*\s*:?=/.test(inner)) tplAction(inner, {...ctx, dot: tplDot(text, m.index), vars}, 0); }
+  return vars;
+}
+function tplImageAt(raw, text, idx, tctx){   // values.yaml first, then values.yaml + each environment file
+  const dot = tplDot(text, idx);
+  const attempt = values => { const c = {...tctx, values}; return tplImage(raw, {...c, dot, vars: tplVarsBefore(text, idx, c)}); };
+  let r = attempt(tctx.values); if (r) return r;
+  for (const o of tctx.overlays || []) { r = attempt(tplMerge(tctx.values, o)); if (r) return r; }
+  return "";
 }
 function tplDefines(text, out){
   let depth = 0, name = null, start = 0;
@@ -707,20 +762,20 @@ function tplTerm(tok, ctx, d){
   if (tok.length >= 2 && (tok[0] === '"' || tok[0] === "'" || tok[0] === "`") && tok[tok.length - 1] === tok[0]) return tok.slice(1, -1);
   if (/^-?\d+(\.\d+)?$/.test(tok)) return tok;
   if (tok[0] === "(" && tok[tok.length - 1] === ")") return tplAction(tok.slice(1, -1), ctx, d);
+  const vm = /^\$([A-Za-z_]\w*)((?:\.[\w-]+)*)$/.exec(tok);
+  if (vm) { const x = ctx.vars && ctx.vars.get(vm[1]); if (!x) return ""; if (!vm[2]) return x.val; return x.path !== null && x.path !== undefined ? tplLookup(ctx.values, tplJoin(x.path, vm[2].slice(1))) : ""; }
+  const p = tplPathOf(tok, ctx);
+  if (p !== null) return p === "" && !tok.replace(/^\$/, "").startsWith(".Values") ? "" : tplLookup(ctx.values, p);
   const t = tok.replace(/^\$/, "");
-  if (t.startsWith(".Values.")) return tplLookup(ctx.values, t.slice(8));
-  const dot = ctx.dot;
-  if (t === ".") return dot ? tplLookup(ctx.values, dot) : "";
-  if (/^\.[A-Za-z_]/.test(t) && !/^\.(Values|Chart|Release|Capabilities|Files|Template)\b/.test(t) && dot !== null && dot !== undefined) return tplLookup(ctx.values, (dot ? dot + "." : "") + t.slice(1));
   if (t === ".Chart.Name") return ctx.name;
   if (t === ".Chart.AppVersion") return ctx.appVersion;
   if (t === ".Chart.Version") return ctx.version;
   return "";
 }
-function tplInclude(name, ctx, d){
+function tplInclude(name, ctx, d, argPath){
   if (/\.fullname$/.test(name)) return tplLookup(ctx.values, "fullnameOverride") || tplLookup(ctx.values, "nameOverride") || ctx.name;
   if (/\.name$/.test(name)) return tplLookup(ctx.values, "nameOverride") || ctx.name;
-  if (ctx.helpers.has(name) && d < 4) return tplText(ctx.helpers.get(name), {...ctx, dot: null}, d + 1);
+  if (ctx.helpers.has(name) && d < 4) return tplText(ctx.helpers.get(name), {...ctx, dot: argPath === undefined ? null : argPath, vars: new Map()}, d + 1);
   return "";
 }
 function tplCall(toks, ctx, d){
@@ -728,7 +783,11 @@ function tplCall(toks, ctx, d){
   const [h, ...a] = toks;
   if (h === "default") return tplCall(a.slice(1), ctx, d) || tplTerm(a[0], ctx, d);
   if (h === "printf") { const fmt = tplTerm(a[0], ctx, d), args = a.slice(1).map(x => tplTerm(x, ctx, d)); let i = 0; return fmt.replace(/%%|%[-+# 0-9.]*[svdqf]/g, m => m === "%%" ? "%" : (i < args.length ? args[i++] : "")); }
-  if (h === "include" || h === "template") return tplInclude(tplTerm(a[0], ctx, d), ctx, d);
+  if (h === "include" || h === "template") {
+    const name = tplTerm(a[0], ctx, d), arg = a[1];
+    if (arg && /image/i.test(name)) { const img = tplImageArg(arg, ctx); if (img) return img; }
+    return tplInclude(name, ctx, d, arg ? tplPathOf(arg, ctx) : null);
+  }
   if (h === "tpl") return d < 4 ? tplText(tplTerm(a[0], ctx, d), ctx, d + 1) : "";
   if (h === "required") return tplTerm(a[1], ctx, d);
   if (h === "coalesce") { for (const x of a) { const v = tplTerm(x, ctx, d); if (v) return v; } return ""; }
@@ -739,6 +798,12 @@ function tplCall(toks, ctx, d){
 }
 function tplAction(inner, ctx, d){
   inner = inner.trim();
+  const asg = /^\$([A-Za-z_]\w*)\s*:?=\s*([\s\S]+)$/.exec(inner);
+  if (asg) {
+    if (ctx.vars) { const rhs = asg[2].trim(), pt = tplSplit(rhs, true), one = pt.length === 1 ? tplSplit(pt[0], false) : [];
+      ctx.vars.set(asg[1], {val: tplAction(rhs, ctx, d), path: one.length === 1 ? tplPathOf(one[0], ctx) : null}); }
+    return "";
+  }
   if (!inner || inner.startsWith("/*") || inner.includes(":=")) return "";
   if (TPL_CTRL.has(inner.split(/\s+/)[0])) return "";
   const parts = tplSplit(inner, true);
@@ -981,7 +1046,8 @@ async function analyseHelm(){
     const sources = [join(C, "Chart.yaml"), ...topValues, ...templates];
     const helpers = new Map();
     for (const t of templates) tplDefines(await readText(t) || "", helpers);
-    const tctx = {values, name: String(chartYaml.name ?? ""), appVersion: String(chartYaml.appVersion ?? ""), version: String(chartYaml.version ?? ""), helpers};
+    const tctx = {values, name: String(chartYaml.name ?? ""), appVersion: String(chartYaml.appVersion ?? ""), version: String(chartYaml.version ?? ""), helpers,
+                  overlays: info.valuesData.filter(v => !/^values\.ya?ml$/i.test(baseName(v.file))).map(v => v.data)};
     // chart files as copied by helm_project_files.py (chart_sources + referenced files + packaged subcharts)
     for (const p of files.filter(p => dirName(p) === C && (["Chart.yaml", "values.schema.json", ".helmignore"].includes(baseName(p)) || /^values.*\.(yaml|yml)$/.test(baseName(p))))) addChartFile(p);
     templates.forEach(p => addChartFile(p));
@@ -997,7 +1063,7 @@ async function analyseHelm(){
         const plainAt = new Map();
         for (const m of blank.matchAll(IMAGE_LINE)) plainAt.set(blank.slice(0, m.index).split("\n").length, m[1]);
         const tplAt = new Map();
-        for (const m of text.matchAll(TPL_IMAGE_RAW)) { const img = tplImage(m[1], {...tctx, dot: tplDot(text, m.index)}); const line = text.slice(0, m.index).split("\n").length; tplAt.set(line, img); if (img) addTplImg(img, `${src}:${line}`, {file: src, line}); }
+        for (const m of text.matchAll(TPL_IMAGE_RAW)) { const img = tplImageAt(m[1], text, m.index, tctx); const line = text.slice(0, m.index).split("\n").length; tplAt.set(line, img); if (img) addTplImg(img, `${src}:${line}`, {file: src, line}); }
         for (const m of text.matchAll(/^[ \t]*-?[ \t]*image:[ \t]*(.*)$/gm)) {
           const line = text.slice(0, m.index).split("\n").length;
           const plain = plainAt.has(line) && imageBasename(plainAt.get(line)) ? plainAt.get(line) : "", tpl = tplAt.get(line) || "";

@@ -44,11 +44,11 @@ code that actually runs:
 Static analysis only: Helm templates are not executed; third-party libraries
 are not copied, only code from the repository.
 
-Version 1.4 - https://github.com/NoAuthZone/Only-Prod-Files
+Version 1.5 - https://github.com/NoAuthZone/Only-Prod-Files
 """
 from __future__ import annotations
 
-__version__ = "1.4"
+__version__ = "1.5"
 PROJECT_URL = "https://github.com/NoAuthZone/Only-Prod-Files"
 
 import argparse
@@ -676,7 +676,7 @@ def extra_images(arch: list[dict], refs: dict, repo: Path, rel) -> dict:
     """Images from packaged charts, external values files and inline values."""
     acc: dict[str, set[str]] = {}
     for a in arch:
-        main_values = {}
+        main_values, overlays = {}, []
         for n, t in sorted(a["values"].items()):
             if yaml is not None:
                 try:
@@ -687,7 +687,9 @@ def extra_images(arch: list[dict], refs: dict, repo: Path, rel) -> dict:
                     images_from_values(data, f"{a['archive']}!/{n}", acc)
                     if re.fullmatch(r"(?i)values\.ya?ml", n.rsplit("/", 1)[-1]):
                         main_values = data
-        ctx = tpl_context(main_values, a.get("meta"), [t for _, t in sorted(a.get("helpers", {}).items())])
+                    else:
+                        overlays.append(data)
+        ctx = tpl_context(main_values, a.get("meta"), [t for _, t in sorted(a.get("helpers", {}).items())], overlays)
         for n, t in sorted(a["templates"].items()):
             bt = blank_actions(t)
             for m in IMAGE_LINE.finditer(bt):
@@ -912,17 +914,107 @@ def _tpl_split(src: str, pipe: bool) -> list[str]:
     return [x for x in out if x != "" or pipe]
 
 
-def _tpl_lookup(values, key: str) -> str:
+_MISSING = object()
+
+
+def _tpl_lookup_raw(values, key: str):
     n = values
+    if key == "":
+        return n
     for k in key.split("."):
         if not isinstance(n, dict) or k not in n:
-            return ""
+            return _MISSING
         n = n[k]
-    if n is None or isinstance(n, (dict, list)):
-        return ""
+    return n
+
+
+def _tpl_scalar(n) -> str:
     if isinstance(n, bool):
         return "true" if n else "false"
+    if isinstance(n, float) and n.is_integer():
+        return str(int(n))
     return str(n)
+
+
+def _tpl_compose(o) -> str:
+    """Image map {registry, repository|repo|name|image, tag} -> 'registry/repository:tag'."""
+    if not isinstance(o, dict):
+        return ""
+    repo = next((o[k] for k in ("repository", "repo", "name", "image") if isinstance(o.get(k), str) and o.get(k)), "")
+    if not repo:
+        return ""
+    reg = o["registry"] if isinstance(o.get("registry"), str) else ""
+    t = o.get("tag")
+    tag = _tpl_scalar(t) if isinstance(t, (str, int, float)) and not isinstance(t, bool) else ""
+    return (reg + "/" if reg else "") + repo + (":" + tag if tag else "")
+
+
+def _tpl_lookup(values, key: str) -> str:
+    n = _tpl_lookup_raw(values, key)
+    if n is _MISSING or n is None:
+        return ""
+    if isinstance(n, dict):
+        return _tpl_compose(n)
+    if isinstance(n, list):
+        return ""
+    return _tpl_scalar(n)
+
+
+def _tpl_join(a, b):
+    return a + "." + b if a and b else (a or b)
+
+
+def _tpl_path_of(tok, ctx):
+    """Values path a token stands for (.Values.x, $.Values.x, .x inside with, $var.x), else None."""
+    if not tok:
+        return None
+    v = re.fullmatch(r"\$([A-Za-z_]\w*)((?:\.[\w-]+)*)", tok)
+    if v:
+        x = (ctx.get("vars") or {}).get(v.group(1))
+        return _tpl_join(x["path"], v.group(2)[1:]) if x and x["path"] is not None else None
+    if tok[0] == "(" and tok[-1] == ")":
+        t = _tpl_split(tok[1:-1].strip(), False)
+        return _tpl_path_of(t[0], ctx) if len(t) == 1 else None
+    t = re.sub(r"^\$(?=\.)", "", tok)
+    if t == ".Values":
+        return ""
+    if t.startswith(".Values."):
+        return t[8:]
+    dot = ctx.get("dot")
+    if t == ".":
+        return dot
+    if re.match(r"\.[A-Za-z_]", t) and not re.match(r"\.(Values|Chart|Release|Capabilities|Files|Template)\b", t) and dot is not None:
+        return _tpl_join(dot, t[1:])
+    return None
+
+
+def _tpl_image_arg(arg, ctx) -> str:
+    cands = []
+    if arg[0] == "(" and arg[-1] == ")":
+        t = _tpl_split(arg[1:-1].strip(), False)
+        if t and t[0] == "dict":
+            cands += t[2::2]
+        elif len(t) == 1:
+            cands.append(t[0])
+    else:
+        cands.append(arg)
+    for c in cands:
+        p_ = _tpl_path_of(c, ctx)
+        if p_ is not None:
+            raw = _tpl_lookup_raw(ctx["values"], p_)
+            r = _tpl_compose(raw) if raw is not _MISSING else ""
+            if r:
+                return r
+    return ""
+
+
+def _tpl_merge(a, b):
+    if not isinstance(a, dict) or not isinstance(b, dict):
+        return b
+    out = dict(a)
+    for k, v in b.items():
+        out[k] = _tpl_merge(out[k], v) if k in out else v
+    return out
 
 
 def tpl_defines(text: str, out: dict) -> None:
@@ -952,24 +1044,28 @@ def _tpl_term(tok, ctx, d) -> str:
         return tok
     if tok[0] == "(" and tok[-1] == ")":
         return _tpl_action(tok[1:-1], ctx, d)
+    vm = re.fullmatch(r"\$([A-Za-z_]\w*)((?:\.[\w-]+)*)", tok)
+    if vm:
+        x = (ctx.get("vars") or {}).get(vm.group(1))
+        if not x:
+            return ""
+        if not vm.group(2):
+            return x["val"]
+        return _tpl_lookup(ctx["values"], _tpl_join(x["path"], vm.group(2)[1:])) if x["path"] is not None else ""
+    p_ = _tpl_path_of(tok, ctx)
+    if p_ is not None:
+        return "" if p_ == "" and not re.sub(r"^\$", "", tok).startswith(".Values") else _tpl_lookup(ctx["values"], p_)
     t = tok[1:] if tok.startswith("$") else tok
-    if t.startswith(".Values."):
-        return _tpl_lookup(ctx["values"], t[8:])
-    dot = ctx.get("dot")
-    if t == ".":
-        return _tpl_lookup(ctx["values"], dot) if dot else ""
-    if re.match(r"\.[A-Za-z_]", t) and not re.match(r"\.(Values|Chart|Release|Capabilities|Files|Template)\b", t) and dot is not None:
-        return _tpl_lookup(ctx["values"], (dot + "." if dot else "") + t[1:])
     return {".Chart.Name": ctx["name"], ".Chart.AppVersion": ctx["appVersion"], ".Chart.Version": ctx["version"]}.get(t, "")
 
 
-def _tpl_include(name, ctx, d) -> str:
+def _tpl_include(name, ctx, d, arg_path=None) -> str:
     if name.endswith(".fullname"):
         return _tpl_lookup(ctx["values"], "fullnameOverride") or _tpl_lookup(ctx["values"], "nameOverride") or ctx["name"]
     if name.endswith(".name"):
         return _tpl_lookup(ctx["values"], "nameOverride") or ctx["name"]
     if name in ctx["helpers"] and d < 4:
-        return _tpl_text(ctx["helpers"][name], dict(ctx, dot=None), d + 1)
+        return _tpl_text(ctx["helpers"][name], dict(ctx, dot=arg_path, vars={}), d + 1)
     return ""
 
 
@@ -985,7 +1081,12 @@ def _tpl_call(toks, ctx, d) -> str:
         it = iter(args)
         return re.sub(r"%%|%[-+# 0-9.]*[svdqf]", lambda m: "%" if m.group() == "%%" else next(it, ""), fmt)
     if h in ("include", "template"):
-        return _tpl_include(_tpl_term(g(0), ctx, d), ctx, d)
+        name, arg = _tpl_term(g(0), ctx, d), g(1)
+        if arg and re.search(r"(?i)image", name):
+            img = _tpl_image_arg(arg, ctx)
+            if img:
+                return img
+        return _tpl_include(name, ctx, d, _tpl_path_of(arg, ctx) if arg else None)
     if h == "tpl":
         return _tpl_text(_tpl_term(g(0), ctx, d), ctx, d + 1) if d < 4 else ""
     if h == "required":
@@ -1007,6 +1108,14 @@ def _tpl_call(toks, ctx, d) -> str:
 
 def _tpl_action(inner: str, ctx, d) -> str:
     inner = inner.strip()
+    asg = re.fullmatch(r"\$([A-Za-z_]\w*)\s*:?=\s*([\s\S]+)", inner)
+    if asg:
+        if ctx.get("vars") is not None:
+            rhs = asg.group(2).strip()
+            pt = _tpl_split(rhs, True)
+            one = _tpl_split(pt[0], False) if len(pt) == 1 else []
+            ctx["vars"][asg.group(1)] = {"val": _tpl_action(rhs, ctx, d), "path": _tpl_path_of(one[0], ctx) if len(one) == 1 else None}
+        return ""
     if not inner or inner.startswith("/*") or ":=" in inner:
         return ""
     if inner.split()[0] in TPL_CTRL:
@@ -1093,14 +1202,15 @@ def tpl_image(raw: str, ctx) -> str:
     return clean_image_ref(r.replace("\x00", ""))
 
 
-def tpl_context(values, chart_meta, helper_texts) -> dict:
+def tpl_context(values, chart_meta, helper_texts, overlays=None) -> dict:
     helpers: dict = {}
     for t in helper_texts:
         tpl_defines(t, helpers)
     meta = chart_meta if isinstance(chart_meta, dict) else {}
     s_ = lambda x: "" if x is None else ("true" if x is True else "false" if x is False else str(x))
     return {"values": values if isinstance(values, dict) else {}, "name": s_(meta.get("name")),
-            "appVersion": s_(meta.get("appVersion")), "version": s_(meta.get("version")), "helpers": helpers}
+            "appVersion": s_(meta.get("appVersion")), "version": s_(meta.get("version")), "helpers": helpers,
+            "overlays": [o for o in (overlays or [])]}
 
 
 def _tpl_dot(text: str, idx: int):
@@ -1130,9 +1240,38 @@ def _tpl_dot(text: str, idx: int):
     return st[-1] if st else None
 
 
+def _tpl_vars_before(text: str, idx: int, ctx) -> dict:
+    """{{ $x := ... }} assignments above the image line."""
+    vars_: dict = {}
+    for m in re.finditer(r"\{\{-?([\s\S]*?)-?\}\}", text[:idx]):
+        inner = m.group(1).strip()
+        if re.match(r"\$[A-Za-z_]\w*\s*:?=", inner):
+            c = dict(ctx, dot=_tpl_dot(text, m.start()))
+            c["vars"] = vars_
+            _tpl_action(inner, c, 0)
+    return vars_
+
+
+def tpl_image_at(raw: str, text: str, idx: int, ctx) -> str:
+    """values.yaml first, then values.yaml + each environment values file."""
+    dot = _tpl_dot(text, idx)
+
+    def attempt(values):
+        c = dict(ctx, values=values)
+        return tpl_image(raw, dict(c, dot=dot, vars=_tpl_vars_before(text, idx, c)))
+    r = attempt(ctx["values"])
+    if r:
+        return r
+    for o in ctx.get("overlays") or []:
+        r = attempt(_tpl_merge(ctx["values"], o))
+        if r:
+            return r
+    return ""
+
+
 def tpl_images_from(text: str, where: str, ctx) -> None:
     for m in TPL_IMAGE_RAW.finditer(text):
-        img = tpl_image(m.group(1), dict(ctx, dot=_tpl_dot(text, m.start())))
+        img = tpl_image_at(m.group(1), text, m.start(), ctx)
         if img:
             TPL_CANDIDATES.setdefault(img, set()).add(f"{where}:{text.count(chr(10), 0, m.start()) + 1}")
 
@@ -1419,17 +1558,19 @@ def images_from_values(values, where: str, acc: dict):
 def collect_images(charts: list[Path], repo: Path, rel, use_manifests: bool, skip: set[Path]) -> dict:
     acc: dict[str, set[str]] = {}
     for chart in charts:
-        main_values = {}
+        main_values, overlays = {}, []
         for vf in sorted(chart.glob("values*.y*ml")):
             data = load_yaml(vf)
             if isinstance(data, dict):
                 images_from_values(data, rel(vf), acc)
                 if re.fullmatch(r"(?i)values\.ya?ml", vf.name):
                     main_values = data
+                else:
+                    overlays.append(data)
         tdir = chart / "templates"
         all_t = sorted((p_ for p_ in tdir.rglob("*") if p_.is_file()), key=lambda x: rel(x)) if tdir.is_dir() else []
         ctx = tpl_context(main_values, load_yaml(chart / "Chart.yaml"),
-                          [x.read_text(encoding="utf-8", errors="replace") for x in all_t])
+                          [x.read_text(encoding="utf-8", errors="replace") for x in all_t], overlays)
         for t in sorted(tdir.rglob("*.y*ml")) if tdir.is_dir() else []:
             if {"tests", "test"} & set(t.relative_to(chart).parts):
                 continue
