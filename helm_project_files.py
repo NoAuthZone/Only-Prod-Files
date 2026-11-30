@@ -24,11 +24,16 @@ With --prod-code the script additionally builds a folder of the production
 code that actually runs:
   1. collect the images the chart deploys (values*.yaml, templates; plain
      Kubernetes manifests when there is no chart or with --manifests)
-  2. map each image to the module that builds it (skaffold incl. jib.project,
+  1b. image names assembled in templates are resolved ({{ .Chart.Name }}, {{ .Values.x }},
+     include "x.name", printf, default, tpl) and images set in CI files are read
+     (helm --set image.repository=..., docker build -t/-f, kaniko --destination/--context,
+     mvn/gradle jib -Djib.to.image=...)
+  2. map each image to the module that builds it (skaffold incl. jib.project, CI build context,
      Maven artifactId / jib / docker image names, Gradle projects, folders with
      a Dockerfile or language build file, then fuzzy name matching)
-  3. add internal module dependencies (Maven/Gradle, test scope excluded) and
-     parent/BOM poms
+  3. add internal module dependencies (Maven/Gradle, test scope excluded), parent/BOM
+     poms (incl. dependencies and BOM imports of the parent) and the Gradle root build
+     (settings, root build file, wrapper, version catalog, buildSrc)
   4. copy only production files: src/main etc. without src/test, src/it, ...;
      in other projects without tests/, __tests__/, test_*.py, *_test.go,
      *.spec.ts ...; chart test pods (templates/tests, helm test hooks) are dropped
@@ -39,11 +44,11 @@ code that actually runs:
 Static analysis only: Helm templates are not executed; third-party libraries
 are not copied, only code from the repository.
 
-Version 1.0 - https://github.com/NoAuthZone/Only-Prod-Files
+Version 1.3 - https://github.com/NoAuthZone/Only-Prod-Files
 """
 from __future__ import annotations
 
-__version__ = "1.0"
+__version__ = "1.3"
 PROJECT_URL = "https://github.com/NoAuthZone/Only-Prod-Files"
 
 import argparse
@@ -523,9 +528,11 @@ def archive_charts(repo: Path, skip: set[Path], rel) -> list[dict]:
                       and fnmatch.fnmatch(n[len(pre):], "values*.y*ml")}
             templates = {n: t for n, t in mem.items() if n.startswith(pre + "templates/") and re.search(r"\.ya?ml$", n)
                          and not {"tests", "test"} & set(n[len(pre):].split("/"))}
+            helpers = {n: t for n, t in mem.items() if n.startswith(pre + "templates/")}
             found.append({"archive": rel(f), "root": root, "name": str(chart.get("name", "")) if isinstance(chart, dict) else "",
                           "version": str(chart.get("version", "")) if isinstance(chart, dict) else "",
-                          "values": values, "templates": templates})
+                          "values": values, "templates": templates, "helpers": helpers,
+                          "meta": chart if isinstance(chart, dict) else {}})
     return found
 
 
@@ -669,6 +676,7 @@ def extra_images(arch: list[dict], refs: dict, repo: Path, rel) -> dict:
     """Images from packaged charts, external values files and inline values."""
     acc: dict[str, set[str]] = {}
     for a in arch:
+        main_values = {}
         for n, t in sorted(a["values"].items()):
             if yaml is not None:
                 try:
@@ -677,10 +685,14 @@ def extra_images(arch: list[dict], refs: dict, repo: Path, rel) -> dict:
                     data = None
                 if isinstance(data, dict):
                     images_from_values(data, f"{a['archive']}!/{n}", acc)
+                    if re.fullmatch(r"(?i)values\.ya?ml", n.rsplit("/", 1)[-1]):
+                        main_values = data
+        ctx = tpl_context(main_values, a.get("meta"), [t for _, t in sorted(a.get("helpers", {}).items())])
         for n, t in sorted(a["templates"].items()):
             bt = blank_actions(t)
             for m in IMAGE_LINE.finditer(bt):
                 acc.setdefault(m.group(1), set()).add(f"{a['archive']}!/{n}:{bt.count(chr(10), 0, m.start()) + 1}")
+            tpl_images_from(t, f"{a['archive']}!/{n}", ctx)
     for vf in refs["values_files"]:
         data = load_yaml(repo / vf)
         if isinstance(data, dict):
@@ -865,6 +877,483 @@ def image_basename(ref: str) -> str:
     return last.split(":")[0].lower()
 
 
+# --------------------------------------------------------------------------- #
+# Image names assembled in templates (same logic as only-prod-files.html)
+#   image: "{{ .Values.global.registry }}/{{ .Chart.Name }}:{{ .Chart.AppVersion }}", include "x.name", printf ...
+# --------------------------------------------------------------------------- #
+TPL_IMAGE_RAW = re.compile(r"^[ \t]*-?[ \t]*image:[ \t]*(.*\{\{.*)$", re.M)
+TPL_CTRL = {"if", "else", "end", "with", "range", "define", "block", "break", "continue"}
+TPL_DEFINE = re.compile(r"\{\{-?\s*(define|if|range|with|block|end)\b([\s\S]*?)-?\}\}")
+TPL_CANDIDATES: dict[str, set[str]] = {}
+
+
+def _tpl_split(src: str, pipe: bool) -> list[str]:
+    out, cur, q, depth = [], "", None, 0
+    for ch in src:
+        if q:
+            cur += ch
+            if ch == q:
+                q = None
+            continue
+        if ch in "\"'`":
+            q = ch; cur += ch; continue
+        if ch == "(":
+            depth += 1; cur += ch; continue
+        if ch == ")":
+            depth -= 1; cur += ch; continue
+        if depth == 0 and (ch == "|" if pipe else ch.isspace()):
+            if pipe or cur:
+                out.append(cur.strip())
+            cur = ""
+            continue
+        cur += ch
+    if pipe or cur:
+        out.append(cur.strip())
+    return [x for x in out if x != "" or pipe]
+
+
+def _tpl_lookup(values, key: str) -> str:
+    n = values
+    for k in key.split("."):
+        if not isinstance(n, dict) or k not in n:
+            return ""
+        n = n[k]
+    if n is None or isinstance(n, (dict, list)):
+        return ""
+    if isinstance(n, bool):
+        return "true" if n else "false"
+    return str(n)
+
+
+def tpl_defines(text: str, out: dict) -> None:
+    depth, name, start = 0, None, 0
+    for m in TPL_DEFINE.finditer(text):
+        if m.group(1) == "end":
+            depth -= 1
+            if depth == 0 and name is not None:
+                out.setdefault(name, text[start:m.start()])
+                name = None
+            if depth < 0:
+                depth = 0
+        else:
+            if m.group(1) == "define" and depth == 0:
+                nm = re.match(r'\s*"([^"]+)"', m.group(2))
+                name = nm.group(1) if nm else None
+                start = m.end()
+            depth += 1
+
+
+def _tpl_term(tok, ctx, d) -> str:
+    if not tok:
+        return ""
+    if len(tok) >= 2 and tok[0] in "\"'`" and tok[-1] == tok[0]:
+        return tok[1:-1]
+    if re.fullmatch(r"-?\d+(\.\d+)?", tok):
+        return tok
+    if tok[0] == "(" and tok[-1] == ")":
+        return _tpl_action(tok[1:-1], ctx, d)
+    t = tok[1:] if tok.startswith("$") else tok
+    if t.startswith(".Values."):
+        return _tpl_lookup(ctx["values"], t[8:])
+    return {".Chart.Name": ctx["name"], ".Chart.AppVersion": ctx["appVersion"], ".Chart.Version": ctx["version"]}.get(t, "")
+
+
+def _tpl_include(name, ctx, d) -> str:
+    if name.endswith(".fullname"):
+        return _tpl_lookup(ctx["values"], "fullnameOverride") or _tpl_lookup(ctx["values"], "nameOverride") or ctx["name"]
+    if name.endswith(".name"):
+        return _tpl_lookup(ctx["values"], "nameOverride") or ctx["name"]
+    if name in ctx["helpers"] and d < 4:
+        return _tpl_text(ctx["helpers"][name], ctx, d + 1)
+    return ""
+
+
+def _tpl_call(toks, ctx, d) -> str:
+    if not toks:
+        return ""
+    h, a = toks[0], toks[1:]
+    g = lambda i: a[i] if i < len(a) else ""
+    if h == "default":
+        return _tpl_call(a[1:], ctx, d) or _tpl_term(g(0), ctx, d)
+    if h == "printf":
+        fmt, args = _tpl_term(g(0), ctx, d), [_tpl_term(x, ctx, d) for x in a[1:]]
+        it = iter(args)
+        return re.sub(r"%%|%[-+# 0-9.]*[svdqf]", lambda m: "%" if m.group() == "%%" else next(it, ""), fmt)
+    if h in ("include", "template"):
+        return _tpl_include(_tpl_term(g(0), ctx, d), ctx, d)
+    if h == "tpl":
+        return _tpl_text(_tpl_term(g(0), ctx, d), ctx, d + 1) if d < 4 else ""
+    if h == "required":
+        return _tpl_term(g(1), ctx, d)
+    if h == "coalesce":
+        for x in a:
+            v = _tpl_term(x, ctx, d)
+            if v:
+                return v
+        return ""
+    if h in ("quote", "squote", "toString", "trim"):
+        return _tpl_term(g(0), ctx, d).strip()
+    if h == "lower":
+        return _tpl_term(g(0), ctx, d).lower()
+    if h == "upper":
+        return _tpl_term(g(0), ctx, d).upper()
+    return _tpl_term(h, ctx, d)
+
+
+def _tpl_action(inner: str, ctx, d) -> str:
+    inner = inner.strip()
+    if not inner or inner.startswith("/*") or ":=" in inner:
+        return ""
+    if inner.split()[0] in TPL_CTRL:
+        return ""
+    parts = _tpl_split(inner, True)
+    v = _tpl_call(_tpl_split(parts[0], False), ctx, d)
+    for p_ in parts[1:]:
+        t = _tpl_split(p_, False)
+        f = t[0] if t else ""
+        a1 = t[1] if len(t) > 1 else ""
+        if f == "default":
+            if not v:
+                v = _tpl_term(a1, ctx, d)
+        elif f == "lower":
+            v = v.lower()
+        elif f == "upper":
+            v = v.upper()
+        elif f == "trim":
+            v = v.strip()
+        elif f == "trimSuffix":
+            x = _tpl_term(a1, ctx, d)
+            if x and v.endswith(x):
+                v = v[:-len(x)]
+        elif f == "trimPrefix":
+            x = _tpl_term(a1, ctx, d)
+            if x and v.startswith(x):
+                v = v[len(x):]
+        elif f == "trunc":
+            m = re.match(r"-?\d+", _tpl_term(a1, ctx, d))
+            if m and int(m.group()) >= 0:
+                v = v[:int(m.group())]
+        elif f == "replace":
+            x, y = _tpl_term(a1, ctx, d), _tpl_term(t[2] if len(t) > 2 else "", ctx, d)
+            if x:
+                v = v.replace(x, y)
+    return v
+
+
+def _tpl_first_branch(text: str) -> str:
+    """Keep only the first branch of if/else (and with/range ... else)."""
+    out, pos, stack = [], 0, []
+    for m in re.finditer(r"\{\{-?([\s\S]*?)-?\}\}", text):
+        skipping = any(stack)
+        words = m.group(1).split()
+        word = words[0] if words else ""
+        if not skipping:
+            out.append(text[pos:m.start()])
+        if word in ("if", "with", "range", "block", "define"):
+            stack.append(False)
+        elif word == "else":
+            if stack:
+                stack[-1] = True
+        elif word == "end":
+            if stack:
+                stack.pop()
+        elif not skipping:
+            out.append(m.group())
+        pos = m.end()
+    if not any(stack):
+        out.append(text[pos:])
+    return "".join(out)
+
+
+def _tpl_text(text: str, ctx, d) -> str:
+    return re.sub(r"\s+", "", re.sub(r"\{\{-?([\s\S]*?)-?\}\}", lambda m: _tpl_action(m.group(1), ctx, d), _tpl_first_branch(text)))
+
+
+def clean_image_ref(r: str) -> str:
+    r = re.sub(r"/+$", "", re.sub(r":+$", "", re.sub(r"^/+", "", re.sub(r"/{2,}", "/", re.sub(r"[\"']", "", r)))))
+    return r if re.fullmatch(r"[A-Za-z0-9._/:@-]+", r) and re.search(r"[A-Za-z]", image_basename(r)) else ""
+
+
+def tpl_image(raw: str, ctx) -> str:
+    v = raw.strip()
+    if len(v) >= 2 and v[0] in "\"'" and v[-1] == v[0]:
+        v = v[1:-1]
+    return clean_image_ref(_tpl_text(v, ctx, 0))
+
+
+def tpl_context(values, chart_meta, helper_texts) -> dict:
+    helpers: dict = {}
+    for t in helper_texts:
+        tpl_defines(t, helpers)
+    meta = chart_meta if isinstance(chart_meta, dict) else {}
+    s_ = lambda x: "" if x is None else ("true" if x is True else "false" if x is False else str(x))
+    return {"values": values if isinstance(values, dict) else {}, "name": s_(meta.get("name")),
+            "appVersion": s_(meta.get("appVersion")), "version": s_(meta.get("version")), "helpers": helpers}
+
+
+def tpl_images_from(text: str, where: str, ctx) -> None:
+    for m in TPL_IMAGE_RAW.finditer(text):
+        img = tpl_image(m.group(1), ctx)
+        if img:
+            TPL_CANDIDATES.setdefault(img, set()).add(f"{where}:{text.count(chr(10), 0, m.start()) + 1}")
+
+
+# --------------------------------------------------------------------------- #
+# CI files: helm --set image..., docker/kaniko/jib builds (same logic as only-prod-files.html)
+# --------------------------------------------------------------------------- #
+CI_NAMES = {"Jenkinsfile", "Makefile", "makefile", "GNUmakefile", ".gitlab-ci.yml", ".gitlab-ci.yaml", "bitbucket-pipelines.yml",
+            ".drone.yml", "cloudbuild.yaml", "cloudbuild.yml", "buildspec.yml", "Taskfile.yml", "justfile"}
+CI_VAR = re.compile(r"""^\s*(?:-\s*)?(?:export\s+|def\s+|env\.|ENV\s+|ARG\s+|set\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*(?::=|\?=|=|:)\s*["']?([^"'\s#]+)["']?\s*$""")
+CI_VALUE_OPTS = {"--build-arg", "--target", "--platform", "--label", "--cache-from", "--cache-to", "--secret", "--progress",
+                 "--network", "--ssh", "-o", "--output", "--iidfile", "--add-host", "--build-context"}
+
+
+def is_ci_file(p: str) -> bool:
+    parts = p.split("/")
+    b = parts[-1]
+    if testlike_path(parts[:-1]):
+        return False
+    if re.search(r"\.(sh|groovy)$", b):
+        return "src" not in parts[:-1]
+    if b in CI_NAMES or b.startswith("Jenkinsfile") or re.match(r"azure-pipelines.*\.ya?ml$", b) \
+            or re.search(r"\.gitlab-ci\.ya?ml$", b) or b.endswith(".mk"):
+        return True
+    return bool(re.match(r"(\.github/workflows|\.gitlab|\.circleci|\.tekton|ci|\.ci|pipelines?)/", p)) and bool(re.search(r"\.ya?ml$", b))
+
+
+def ci_subst(s: str, vars_: dict) -> str:
+    rx = re.compile(r"\$\{\{\s*(?:env\.|vars\.)?(\w+)\s*\}\}|\$\{(?:env\.)?(\w+)\}|\$\((\w+)\)|\$(\w+)")
+    for _ in range(3):
+        s = rx.sub(lambda m: vars_.get(next(g for g in m.groups() if g is not None), m.group()), s)
+    s = re.sub(r"\$\{\{[^}]*\}\}|\$\{[^}]*\}|\$\([^)]*\)|\$\w+", "", s)
+    return re.sub(r"""^["']+|["']+$""", "", s)
+
+
+def ci_tokens(s: str) -> list[str]:
+    out, cur, q, has = [], "", None, False
+    for ch in s:
+        if q:
+            if ch == q:
+                q = None
+            else:
+                cur += ch
+            continue
+        if ch in "\"'":
+            q = ch; has = True; continue
+        if ch.isspace():
+            if cur or has:
+                out.append(cur)
+            cur, has = "", False
+            continue
+        cur += ch
+    if cur or has:
+        out.append(cur)
+    return out
+
+
+class CiScan:
+    def __init__(self, repo: Path, skip: set[Path]):
+        self.repo = repo
+        self.files = sorted(f.relative_to(repo).as_posix() for f in walk_files(repo, skip) if f.is_file())
+        self.file_set = set(self.files)
+        self.dirs = set()
+        for dirpath, dirnames, _ in os.walk(repo):
+            dp = Path(dirpath)
+            dirnames[:] = [x for x in dirnames if (not skip_abs(dp / x) or (INCLUDE_GENERATED and x in BUILD_DIRS))
+                           and (dp / x).resolve() not in skip]
+            for x in dirnames:
+                self.dirs.add((dp / x).relative_to(repo).as_posix())
+        for f in self.files:
+            d = _dir_name(f)
+            while d:
+                self.dirs.add(d)
+                d = _dir_name(d)
+
+    def read(self, rel_path: str, limit: int) -> str:
+        try:
+            return (self.repo / rel_path).read_bytes()[:limit].decode("utf-8", errors="replace")
+        except OSError:
+            return ""
+
+    @staticmethod
+    def base(file: str) -> str:
+        b = _base_name(file)
+        return _dir_name(file) if b in ("Makefile", "makefile", "GNUmakefile") or b.endswith(".mk") else ""
+
+    def ci_dir(self, path: str, file: str, vars_: dict, extra=None):
+        c = re.sub(r"^dir://", "", ci_subst(path, vars_))
+        bases = list(dict.fromkeys([self.base(file)] + ([extra] if extra is not None else []) + [_dir_name(file), ""]))
+        for b in bases:
+            r = _norm_rel(b, c)
+            if r is not None and (r == "" or r in self.dirs):
+                return r
+        return None
+
+    def ci_file(self, path: str, file: str, vars_: dict, ctx_dir):
+        c = ci_subst(path, vars_)
+        bases = list(dict.fromkeys([self.base(file)] + ([ctx_dir] if ctx_dir is not None else []) + [_dir_name(file), ""]))
+        for b in bases:
+            r = _norm_rel(b, c)
+            if r is not None and r in self.file_set:
+                return r
+        return None
+
+    def docker_target(self, dockerfile, ctx, file, vars_):
+        ctx_dir = "" if ctx is None else self.ci_dir(ctx, file, vars_)
+        df = self.ci_file(dockerfile, file, vars_, ctx_dir) if dockerfile else None
+        if not df and ctx_dir is not None:
+            cand = _norm_rel(ctx_dir, "Dockerfile")
+            if cand in self.file_set:
+                df = cand
+        if df:
+            for ln in self.read(df, 4 * 1048576).split("\n"):
+                m = re.match(r"^\s*(?:COPY|ADD)\s+(.*)$", ln, re.I)
+                if not m:
+                    continue
+                toks = ci_tokens(m.group(1))
+                if any(t.startswith("--from") for t in toks):
+                    continue
+                for src in [t for t in toks if not t.startswith("--")][:-1]:
+                    k = re.search(r"(^|/)(target|build/libs)/", src)
+                    if not k:
+                        continue
+                    prefix = re.sub(r"^\./", "", src[:k.start()])
+                    md = _norm_rel(ctx_dir or "", prefix)
+                    if md is not None and (md == "" or md in self.dirs):
+                        return md
+            return _dir_name(df)
+        return ctx_dir
+
+    def scan(self):
+        images: dict[str, set[str]] = {}
+        hints: dict[str, str] = {}
+
+        def hint(ref, target):
+            base = image_basename(clean_image_ref(ref))
+            if base and target is not None and base not in hints:
+                hints[base] = target
+        for file in [f for f in self.files if is_ci_file(f)]:
+            text = self.read(file, 2 * 1048576)
+            raw = text.split("\n")
+            vars_: dict[str, str] = {}
+            for ln in raw:
+                m = CI_VAR.match(ln)
+                if m and m.group(1) not in vars_:
+                    vars_[m.group(1)] = m.group(2)
+            logical, i = [], 0
+            while i < len(raw):
+                ln, start = raw[i], i + 1
+                while re.search(r"\\\s*$", ln) and i + 1 < len(raw):
+                    i += 1
+                    ln = re.sub(r"\\\s*$", " ", ln) + raw[i]
+                logical.append((ln, start))
+                i += 1
+            for ln, line_no in [(re.sub(r"\$\{\{([^}]*)\}\}", lambda m: "${{" + re.sub(r"\s+", "", m.group(1)) + "}}", x), n_)
+                                for x, n_ in logical]:
+                for m in re.finditer(r"""--set(?:-string)?(?:=|\s+)(?:"([^"]*)"|'([^']*)'|(\S+))""", ln):
+                    val = next(g for g in m.groups() if g is not None)
+                    for kv in val.split(","):
+                        k = kv.find("=")
+                        if k <= 0:
+                            continue
+                        key = kv[:k].strip().lower()
+                        segs = key.split(".")
+                        if not (key == "image" or (segs[-1] in ("repository", "image", "name", "repo") and any("image" in x for x in segs))):
+                            continue
+                        img = clean_image_ref(ci_subst(kv[k + 1:].strip(), vars_))
+                        if img:
+                            images.setdefault(img, set()).add(f"{file}:{line_no}")
+                db = re.search(r"\b(?:docker|podman|nerdctl|buildah)\s+(?:buildx\s+)?(?:build|bud)\b(.*)$", ln)
+                if db:
+                    toks, tags, dfile, ctx = ci_tokens(db.group(1)), [], None, None
+                    j = 0
+                    while j < len(toks):
+                        t = toks[j]
+                        if t in ("&&", "||", ";", "|"):
+                            break
+                        if t in ("-t", "--tag"):
+                            j += 1; tags.append(toks[j] if j < len(toks) else "")
+                        elif t.startswith("--tag="):
+                            tags.append(t[6:])
+                        elif t in ("-f", "--file"):
+                            j += 1; dfile = toks[j] if j < len(toks) else None
+                        elif t.startswith("--file="):
+                            dfile = t[7:]
+                        elif t in CI_VALUE_OPTS:
+                            j += 1
+                        elif t.startswith("-"):
+                            pass
+                        else:
+                            ctx = re.sub(r";+$", "", t)
+                        j += 1
+                    if tags:
+                        target = self.docker_target(dfile or None, ctx, file, vars_)
+                        for t in tags:
+                            hint(ci_subst(t, vars_), target)
+                if re.search(r"--destination\b", ln):
+                    def val(rx):
+                        m = re.search(rx, ln)
+                        if not m:
+                            return None
+                        tk = ci_tokens(m.group(1))
+                        return tk[0] if tk and tk[0] else None
+                    ctx, df = val(r"--context(?:=|\s+)(\S+)"), val(r"--dockerfile(?:=|\s+)(\S+)")
+                    target = self.docker_target(df, "." if ctx is None else ctx, file, vars_)
+                    for m in re.finditer(r"--destination(?:=|\s+)(\S+)", ln):
+                        tk = ci_tokens(m.group(1))
+                        hint(ci_subst(tk[0] if tk else "", vars_), target)
+                jm = re.search(r"-D(?:jib\.to\.image|image|spring-boot\.build-image\.imageName)=(\S+)", ln)
+                if jm:
+                    target = ""
+                    pl = re.search(r"(?:\s-pl|--projects)(?:=|\s+)(\S+)", ln)
+                    pf = re.search(r"\s-f(?:=|\s+)(\S+)", ln)
+                    gt = re.search(r"(?:^|\s):?([\w-]+(?::[\w-]+)*):(?:jib|jibDockerBuild|jibBuildTar|bootBuildImage)\b", ln)
+                    if pl:
+                        first = (ci_tokens(pl.group(1)) or [""])[0].split(",")[0]
+                        if first.startswith(":"):
+                            target = "name:" + first[1:]
+                        else:
+                            d_ = self.ci_dir(first, file, vars_)
+                            target = d_ if d_ is not None else "name:" + first
+                    elif pf:
+                        fp = (ci_tokens(pf.group(1)) or [""])[0]
+                        d_ = self.ci_dir((_dir_name(fp) or ".") if fp.endswith(".xml") else fp, file, vars_)
+                        if d_ is not None:
+                            target = d_
+                    elif gt:
+                        d_ = self.ci_dir(gt.group(1).replace(":", "/"), file, vars_)
+                        if d_ is not None:
+                            target = d_
+                    tk = ci_tokens(jm.group(1))
+                    hint(ci_subst(tk[0] if tk else "", vars_), target)
+        return images, hints
+
+
+def ci_unit(target: str, units: dict, repo: Path):
+    if target.startswith("name:"):
+        n = target[5:]
+        rank = {"maven": 0, "gradle": 1, "generic": 2}
+        cands = sorted([u for u in units.values() if u.name == n or n.lower() in u.aliases],
+                       key=lambda u: (rank[u.kind], u.path.relative_to(repo).as_posix() if inside(u.path, repo) else str(u.path)))
+        return cands[0] if cands else None
+    first = None
+    d = target
+    while True:
+        u = units.get((repo / d).resolve() if d else repo.resolve())
+        if u:
+            if u.kind != "generic" and u.packaging != "pom":
+                return u
+            if first is None and u.kind == "generic":
+                first = u
+        if d == "":
+            break
+        d = _dir_name(d)
+    if first:
+        return first
+    path = (repo / target).resolve() if target else repo.resolve()
+    return Unit(_base_name(target) or repo.name, path, "generic")
+
+
 def images_from_values(values, where: str, acc: dict):
     """Find image names in a values tree: image: x, image: {repository: x}, image.master: x ..."""
     def walk(node, path):
@@ -891,16 +1380,25 @@ def images_from_values(values, where: str, acc: dict):
 def collect_images(charts: list[Path], repo: Path, rel, use_manifests: bool, skip: set[Path]) -> dict:
     acc: dict[str, set[str]] = {}
     for chart in charts:
+        main_values = {}
         for vf in sorted(chart.glob("values*.y*ml")):
             data = load_yaml(vf)
             if isinstance(data, dict):
                 images_from_values(data, rel(vf), acc)
-        for t in sorted((chart / "templates").rglob("*.y*ml")) if (chart / "templates").is_dir() else []:
+                if re.fullmatch(r"(?i)values\.ya?ml", vf.name):
+                    main_values = data
+        tdir = chart / "templates"
+        all_t = sorted((p_ for p_ in tdir.rglob("*") if p_.is_file()), key=lambda x: rel(x)) if tdir.is_dir() else []
+        ctx = tpl_context(main_values, load_yaml(chart / "Chart.yaml"),
+                          [x.read_text(encoding="utf-8", errors="replace") for x in all_t])
+        for t in sorted(tdir.rglob("*.y*ml")) if tdir.is_dir() else []:
             if {"tests", "test"} & set(t.relative_to(chart).parts):
                 continue
-            text = blank_actions(t.read_text(encoding="utf-8", errors="replace"))
+            raw_t = t.read_text(encoding="utf-8", errors="replace")
+            text = blank_actions(raw_t)
             for m in IMAGE_LINE.finditer(text):
                 acc.setdefault(m.group(1), set()).add(f"{rel(t)}:{text.count(chr(10), 0, m.start()) + 1}")
+            tpl_images_from(raw_t, rel(t), ctx)
     if use_manifests:
         chart_dirs = set(charts)
         for f in walk_files(repo, skip):
@@ -927,6 +1425,7 @@ class Unit:
         self.modules: list[Path] = []
         self.deps: list[tuple[str, str]] = []  # (group, artifact) or ("", gradle-path)
         self.parent: tuple[str, str] | None = None
+        self.groot: Path | None = None   # Gradle: directory of settings.gradle
         self.aliases: set[str] = {name.lower()}
 
 
@@ -997,8 +1496,10 @@ def index_units(repo: Path, skip: set[Path]) -> dict[Path, Unit]:
                 d = (base / p.replace(":", "/")).resolve()
                 if d.is_dir() and d not in units:
                     units[d] = Unit(p.split(":")[-1], d, "gradle")
+                    units[d].groot = base
         if base not in units:
             units[base] = Unit(base.name, base, "gradle")
+            units[base].groot = base
     for d, u in units.items():
         if u.kind != "gradle":
             continue
@@ -1049,10 +1550,14 @@ def tokens(name: str) -> set[str]:
     return {t for t in re.split(r"[^a-z0-9]+", name.lower()) if t}
 
 
-def match_image(base: str, units: dict[Path, Unit], skaffold: dict[str, Path]):
+def match_image(base: str, units: dict[Path, Unit], skaffold: dict[str, Path], ci: dict | None = None, repo: Path | None = None):
     if base in skaffold:
         ctx = skaffold[base]
         return (units.get(ctx) or Unit(ctx.name, ctx, "generic")), "skaffold"
+    if ci and repo is not None and base in ci:
+        u = ci_unit(ci[base], units, repo)
+        if u:
+            return u, "ci"
     exact = [u for u in units.values() if base in u.aliases]
     if exact:
         rank = {"maven": 0, "gradle": 1, "generic": 2}
@@ -1114,14 +1619,42 @@ def unit_closure(start: list[Unit], units: dict[Path, Unit], excluded: set | Non
                 if not pu or pu.path in parents:
                     break
                 parents.add(pu.path)
+                for g, a in pu.deps:            # inherited dependencies and imported BOMs of the parent
+                    dep = by_ga.get((g, a)) or by_ga.get(("", a))
+                    if dep:
+                        if dep.packaging == "pom" and not dep.modules:
+                            parents.add(dep.path)
+                        else:
+                            queue.append((dep, f"dependency of {pu.name}"))
                 p = pu.parent
         elif u.kind == "gradle":
+            if u.groot is not None:      # settings, root build, wrapper, version catalog, buildSrc
+                parents.add(u.groot)
             for _, gp in u.deps:
                 dep = by_gradle.get(gp.split(":")[-1])
                 if dep:
                     queue.append((dep, f"dependency of {u.name}"))
     parents -= set(chosen)
     return chosen, parents
+
+
+GRADLE_ROOT_FILES = ["settings.gradle", "settings.gradle.kts", "build.gradle", "build.gradle.kts", "gradle.properties", "gradlew",
+                     "gradlew.bat", "gradle/wrapper/gradle-wrapper.properties", "gradle/wrapper/gradle-wrapper.jar", "gradle/libs.versions.toml"]
+
+
+def gradle_root_files(root: Path, repo: Path, skip: set[Path]) -> list[Path]:
+    """Files a Gradle build needs from its root: settings, root build, wrapper, version catalog, buildSrc."""
+    if not ((root / "settings.gradle").is_file() or (root / "settings.gradle.kts").is_file()):
+        return []
+    out = [root / f for f in GRADLE_ROOT_FILES
+           if (root / f).is_file() and not skipped_ancestor((root / f).resolve().relative_to(repo.resolve()).parts[:-1])]
+    bs = root / "buildSrc"
+    if bs.is_dir() and not skip_abs(bs):
+        for f in sorted(walk_files(bs, skip)):
+            parts = f.relative_to(root).parts
+            if not testlike_path(parts[:-1]) and not TEST_FILE.match(f.name):
+                out.append(f)
+    return out
 
 
 def prod_files(unit: Unit, units: dict[Path, Unit], stats: dict) -> list[Path]:
@@ -1134,7 +1667,8 @@ def prod_files(unit: Unit, units: dict[Path, Unit], stats: dict) -> list[Path]:
         return name.lower().startswith("dockerfile") or name.endswith(".dockerfile") or \
             any(fnmatch.fnmatch(name, b) for b in BUILD_FILES)
 
-    standard = (d / "src" / "main").is_dir()
+    # like the browser: a skipped src/ or src/main/ is not there
+    standard = (d / "src" / "main").is_dir() and not skip_abs(d / "src") and not skip_abs(d / "src" / "main")
     if unit.kind in ("maven", "gradle") and standard:
         for f in sorted(d.iterdir()):
             if f.is_file() and (is_build_or_docker(f.name) or f.name in ("lombok.config",)):
@@ -1142,6 +1676,8 @@ def prod_files(unit: Unit, units: dict[Path, Unit], stats: dict) -> list[Path]:
         src = d / "src"
         if src.is_dir():
             for sub in sorted(src.iterdir()):
+                if sub.is_dir() and skip_abs(sub):
+                    continue
                 if sub.is_dir() and TEST_SRC_DIR.match(sub.name):
                     stats["test_dirs"].append(sub)
                     continue
@@ -1202,6 +1738,13 @@ def run_prod_code(repo: Path, out: Path, charts: list[Path], rel, args, skip: se
     images = collect_images(charts, repo, rel, use_manifests, skip)
     for ref, locs in (extra or {}).items():
         images.setdefault(ref, set()).update(locs)
+    ci_images, ci_hints = CiScan(repo, skip).scan()          # helm --set image..., docker/kaniko/jib builds
+    for ref, locs in ci_images.items():
+        images.setdefault(ref, set()).update(locs)
+    known_bases = {image_basename(r) for r in images}         # template-resolved names only if not found otherwise
+    for ref in sorted(TPL_CANDIDATES):
+        if image_basename(ref) not in known_bases:
+            images.setdefault(ref, set()).update(TPL_CANDIDATES[ref])
     units = index_units(repo, skip)
     skaf = skaffold_map(repo, skip)
 
@@ -1212,7 +1755,7 @@ def run_prod_code(repo: Path, out: Path, charts: list[Path], rel, args, skip: se
         base = image_basename(ref)
         if not base:
             continue
-        unit, how = match_image(base, units, skaf)
+        unit, how = match_image(base, units, skaf, ci_hints, repo)
         if unit:
             units.setdefault(unit.path, unit)
         if base in image_map:                       # manual mapping from the browser ("Module (code to load)")
@@ -1266,6 +1809,9 @@ def run_prod_code(repo: Path, out: Path, charts: list[Path], rel, args, skip: se
         for bf in ("pom.xml",):
             if (p / bf).is_file():
                 to_copy.setdefault(p / bf, f"{rel(p)} (parent/BOM pom)")
+    for p in sorted(parents, key=lambda x: "" if rel(x) == "." else rel(x)):
+        for f in gradle_root_files(p, repo, skip):
+            to_copy.setdefault(f, f"{rel(p)} (Gradle root build)")
     # reasons in the browser's wording (used by --baseline)
     PROD_REASONS.clear()
     rp = lambda x: "(root)" if rel(x) == "." else rel(x)
@@ -1276,6 +1822,9 @@ def run_prod_code(repo: Path, out: Path, charts: list[Path], rel, args, skip: se
     for p in parents:
         if (p / "pom.xml").is_file():
             PROD_REASONS.setdefault(rel(p / "pom.xml"), f"{rp(p)} – parent/BOM POM")
+    for p in sorted(parents, key=lambda x: "" if rel(x) == "." else rel(x)):
+        for f in gradle_root_files(p, repo, skip):
+            PROD_REASONS.setdefault(rel(f), f"{rp(p)} – Gradle root build")
 
     n = 0
     for f in sorted(to_copy, key=rel):
@@ -1312,6 +1861,10 @@ def run_prod_code(repo: Path, out: Path, charts: list[Path], rel, args, skip: se
         "excluded_test_dirs": sorted(rel(p) for p in stats["test_dirs"]),
         "excluded_test_files": stats["test_files"],
         "_files": sorted(rel(f) for f in to_copy if f.resolve().is_file() and inside(f.resolve(), repo)),
+        "_ctx": {"units": sorted("" if rel(u) == "." else rel(u) for u in units if inside(u, repo)),
+                 "chosen": sorted("" if rel(u) == "." else rel(u) for u in chosen),
+                 "chart_tests": sorted(rel(f) for c in charts if (c / "templates").is_dir()
+                                       for f in (c / "templates").rglob("*") if f.is_file() and is_chart_test(f))},
     }
 
 
@@ -1403,7 +1956,7 @@ def compile_rule(r: dict):
 
 
 def rules_plan(files: list[str], dirs: list[str], rules: list[dict], overrides: dict | None = None,
-               prod_map: set | None = None) -> dict:
+               prod_map: set | None = None, note_fn=None) -> dict:
     """Decide for every file: keep | delete | move | rule-keep. Paths are relative, '/'-separated.
     overrides: manual decisions with top priority - {"a/b.txt": "keep"|"delete", "a/dir/": "keep"}."""
     overrides = overrides or {}
@@ -1520,7 +2073,8 @@ def rules_plan(files: list[str], dirs: list[str], rules: list[dict], overrides: 
             continue
         if prod_map is not None and f not in prod_map and kind != "protect":
             if not keep:
-                entries.append({"path": f, "action": "delete", "rule": HELM_RULE, "helm": True, "note": "not part of any deployed module"})
+                entries.append({"path": f, "action": "delete", "rule": HELM_RULE, "helm": True,
+                                "note": note_fn(f) if note_fn else "not part of any deployed module"})
                 if kind in ("delete", "flatten"):
                     counts[info["dir"]] += 1
                 continue
@@ -1692,7 +2246,7 @@ SENSITIVE_PATH = re.compile(r"(?i)\.(keytab|jks|p12|pfx|pem|key|crt|cer|kdb|keys
 
 def _de_match(how: str) -> str:
     how = str(how)
-    return {"name": "Name", "name (suffix)": "Name (without suffix)", "skaffold": "Skaffold"}.get(how, how)
+    return {"name": "Name", "name (suffix)": "Name (without suffix)", "skaffold": "Skaffold", "ci": "CI"}.get(how, how)
 
 
 def _de(text: str) -> str:
@@ -2084,8 +2638,31 @@ def write_baseline(args, out: Path, report: dict) -> None:
           f"{s_['skipped_folders']} skipped)")
 
 
+def non_prod_note(path: str, unit_dirs: list[str], chosen: set, chart_tests: set) -> str:
+    """Why a file is not prod (same wording as only-prod-files.html)."""
+    if path in chart_tests:
+        return "Helm test pod"
+    u = next((d for d in unit_dirs if d == "" or path.startswith(d + "/")), None)
+    if u is None or u not in chosen:
+        return "not part of any deployed module"
+    parts = (path[len(u) + 1:] if u else path).split("/")
+    name, label = parts[-1], u or "(root)"
+    test = (parts[0] == "src" and len(parts) > 2 and bool(TEST_SRC_DIR.match(parts[1]))) or testlike_path(parts[:-1]) \
+        or bool(TEST_FILE.match(name)) or bool(JVM_TEST_FILE.match(name))
+    return f"test code of {label}" if test else f"not production code of {label}"
+
+
+def note_fn_from(prod: dict | None):
+    ctx = (prod or {}).get("_ctx")
+    if not ctx:
+        return None
+    dirs = sorted(ctx["units"], key=lambda d: (-len(d), d))
+    chosen, tests = set(ctx["chosen"]), set(ctx["chart_tests"])
+    return lambda f: non_prod_note(f, dirs, chosen, tests)
+
+
 def plan_step(repo: Path, out: Path, rel, rules: list[dict], overrides: dict, prod_set: set | None,
-              copied_now: set[str], dry_run: bool) -> dict:
+              copied_now: set[str], dry_run: bool, note_fn=None) -> dict:
     """Apply browser rules like only-prod-files.html: plan over all repository files, prod_set = Helm filter."""
     files, dirs = [], []
     for dirpath, dirnames, filenames in os.walk(repo):
@@ -2095,7 +2672,7 @@ def plan_step(repo: Path, out: Path, rel, rules: list[dict], overrides: dict, pr
             dirs.append((dp / d).relative_to(repo).as_posix())
         for fn in filenames:
             files.append((dp / fn).relative_to(repo).as_posix())
-    pl = rules_plan(files, dirs, rules, overrides, prod_set)
+    pl = rules_plan(files, dirs, rules, overrides, prod_set, note_fn if prod_set is not None else None)
     LAST_PLAN.clear()
     LAST_PLAN.update(entries=pl["entries"], rules=[rule_label(i, r) + ("" if r.get("enabled", True) else " (off)") for i, r in enumerate(rules)],
                      helm=prod_set is not None)
@@ -2231,7 +2808,7 @@ def main() -> int:
         rep = {"repository": str(repo), "output": str(out), "dry_run": args.dry_run, "charts": [], "prod_code": prod}
         dropped = drop_step()
         if cfg is not None:
-            dropped = plan_step(repo, out, rel, rules, overrides, set(prod["_files"]), set(prod["_files"]), args.dry_run)
+            dropped = plan_step(repo, out, rel, rules, overrides, set(prod["_files"]), set(prod["_files"]), args.dry_run, note_fn_from(prod))
             print_drop(dropped)
         if dropped:
             rep["test_names_removed"] = dropped
@@ -2364,7 +2941,7 @@ def main() -> int:
     if cfg is not None or args.all_files:
         copied_now = {c["file"] for c in copied} | set(prod["_files"] if prod else [])
         prod_set = None if args.all_files else copied_now
-        dropped = plan_step(repo, out, rel, rules, overrides, prod_set, copied_now, args.dry_run)
+        dropped = plan_step(repo, out, rel, rules, overrides, prod_set, copied_now, args.dry_run, note_fn_from(prod))
         if cfg is not None or rules:
             print_drop(dropped)
         else:
@@ -2388,7 +2965,7 @@ def main() -> int:
         }
         if prod is not None:
             report["chart_tests_dropped"] = dropped_tests
-            report["prod_code"] = {k: v for k, v in prod.items() if k != "_files"}
+            report["prod_code"] = {k: v for k, v in prod.items() if k not in ("_files", "_ctx")}
         if dropped:
             report["test_names_removed"] = dropped
         write_reports(report, args, out)

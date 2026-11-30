@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Only Prod Files 1.0 – rules, Helm analysis, log</title>
+<title>Only Prod Files 1.3 – rules, Helm analysis, log</title>
 <style>
 :root{--bg:#f7f7f5;--fg:#1d1d1b;--muted:#6b6b66;--card:#fff;--line:#e3e2dc;--accent:#2f5d8a;--accentfg:#fff;
 --ok:#2e7d4f;--okbg:#e6f3ea;--warn:#9a6200;--warnbg:#fbf0dc;--crit:#b3261e;--critbg:#fbe4e2;--info:#2f5d8a;--infobg:#e4edf6;--mark:#fff1a8}
@@ -109,13 +109,13 @@ details.helm-chart>summary{cursor:pointer;padding:4px 0}
 .loc:hover{color:var(--accent)}
 footer{color:var(--muted);font-size:12px;margin-top:24px}
 </style>
-<script>const APP_VERSION = "1.0", APP_URL = "https://github.com/NoAuthZone/Only-Prod-Files";</script>
+<script>const APP_VERSION = "1.3", APP_URL = "https://github.com/NoAuthZone/Only-Prod-Files";</script>
 <script>(function(){try{var t=localStorage.getItem('opf.theme');if(t==='light'||t==='dark')document.documentElement.setAttribute('data-theme',t);}catch(e){}})();</script>
 </head>
 <body>
 <div class="theme" role="group" aria-label="Theme"><button type="button" data-theme-set="auto" title="Follow system setting">Auto</button><button type="button" data-theme-set="light">Light</button><button type="button" data-theme-set="dark">Dark</button></div>
 <main>
-<h1>Only Prod Files <span class="ver">v1.0</span></h1>
+<h1>Only Prod Files <span class="ver">v1.3</span></h1>
 <p class="sub">Load a ZIP file or folder, apply rules, analyse Helm charts and create a cleaned ZIP. Everything runs locally in your browser. · <a href="https://github.com/NoAuthZone/Only-Prod-Files" target="_blank" rel="noopener noreferrer">GitHub</a></p>
 
 <section class="card">
@@ -225,7 +225,7 @@ footer{color:var(--muted);font-size:12px;margin-top:24px}
   </div>
 </div>
 
-<footer>Rules identical to <span class="mono">helm_project_files.py --rules</span> (export via "Export rules"). Files are only deleted after confirmation and only in the loaded folder.<br>Only Prod Files v1.0 · <a href="https://github.com/NoAuthZone/Only-Prod-Files" target="_blank" rel="noopener noreferrer">github.com/NoAuthZone/Only-Prod-Files</a></footer>
+<footer>Rules identical to <span class="mono">helm_project_files.py --rules</span> (export via "Export rules"). Files are only deleted after confirmation and only in the loaded folder.<br>Only Prod Files v1.3 · <a href="https://github.com/NoAuthZone/Only-Prod-Files" target="_blank" rel="noopener noreferrer">github.com/NoAuthZone/Only-Prod-Files</a></footer>
 </main>
 
 <script>
@@ -295,7 +295,7 @@ function compileRule(r){
   throw new Error("unknown match type " + r.match);
 }
 
-function rulesPlan(files, dirs, rules, overrides, prodMap){
+function rulesPlan(files, dirs, rules, overrides, prodMap, noteFn){
   overrides = overrides || {}; prodMap = prodMap || null;
   const compiled = [], errors = [];
   rules.forEach((r, i) => {
@@ -353,7 +353,7 @@ function rulesPlan(files, dirs, rules, overrides, prodMap){
     if (man === "delete") { entries.push({path: f, action: "delete", rule: "manual", manual: true, note: ""}); if (kind === "delete" || kind === "flatten") counts.set(info.dir, counts.get(info.dir) + 1); continue; }
     if (man === "keep") { entries.push({path: f, action: "keep", rule: "manual", manual: true, note: overrides[f] ? "" : "folder kept manually"}); if (kind === "delete" || kind === "flatten") partial.add(info.dir); continue; }
     if (prodMap && !prodMap.has(f) && kind !== "protect") {
-      if (!keep) { entries.push({path: f, action: "delete", rule: HELM_RULE, helm: true, note: "not part of any deployed module"}); if (kind === "delete" || kind === "flatten") counts.set(info.dir, counts.get(info.dir) + 1); continue; }
+      if (!keep) { entries.push({path: f, action: "delete", rule: HELM_RULE, helm: true, note: noteFn ? noteFn(f) : "not part of any deployed module"}); if (kind === "delete" || kind === "flatten") counts.set(info.dir, counts.get(info.dir) + 1); continue; }
       if (!kind) { entries.push({path: f, action: "rule-keep", rule: keep, note: "exception to the Helm filter"}); continue; }
     }
     if (kind === "protect") entries.push({path: f, action: "keep", rule: info.rule, note: `folder ${info.dir}/ protected`});
@@ -672,6 +672,241 @@ function pathKind(p){ const first = "/" + p.replace(/^\/+|\/+$/g, "").split("/")
 function lookup(values, dotted){ let n = values; for (const k of dotted.replace(/^\./, "").split(".")) { if (!n || typeof n !== "object" || !(k in n)) return null; n = n[k]; } return typeof n === "string" ? n : null; }
 function maskSecret(v){ return v.length <= 2 ? "***" : v.slice(0, 2) + "***" + ` (${v.length} chars)`; }
 
+/* ---------- image names that are assembled in templates (same logic as helm_project_files.py) ----------
+   image: "{{ .Values.global.registry }}/{{ .Chart.Name }}:{{ .Chart.AppVersion }}", include "x.name", printf, default, tpl … */
+const TPL_IMAGE_RAW = /^[ \t]*-?[ \t]*image:[ \t]*(.*\{\{.*)$/gm;
+const TPL_CTRL = new Set(["if", "else", "end", "with", "range", "define", "block", "break", "continue"]);
+const TPL_DEFINE = /\{\{-?\s*(define|if|range|with|block|end)\b([\s\S]*?)-?\}\}/g;
+function tplSplit(src, sepIsPipe){
+  const out = []; let cur = "", q = null, depth = 0;
+  for (const ch of src) {
+    if (q) { cur += ch; if (ch === q) q = null; continue; }
+    if (ch === '"' || ch === "'" || ch === "`") { q = ch; cur += ch; continue; }
+    if (ch === "(") { depth++; cur += ch; continue; }
+    if (ch === ")") { depth--; cur += ch; continue; }
+    if (depth === 0 && (sepIsPipe ? ch === "|" : /\s/.test(ch))) { if (sepIsPipe || cur) out.push(cur.trim()); cur = ""; continue; }
+    cur += ch;
+  }
+  if (sepIsPipe || cur) out.push(cur.trim());
+  return out.filter(x => x !== "" || sepIsPipe);
+}
+function tplLookup(values, key){
+  let n = values;
+  for (const k of key.split(".")) { if (!n || typeof n !== "object" || Array.isArray(n) || !Object.prototype.hasOwnProperty.call(n, k)) return ""; n = n[k]; }
+  return n === null || n === undefined || typeof n === "object" ? "" : String(n);
+}
+function tplDefines(text, out){
+  let depth = 0, name = null, start = 0;
+  for (const m of text.matchAll(TPL_DEFINE)) {
+    if (m[1] === "end") { depth--; if (depth === 0 && name !== null) { if (!out.has(name)) out.set(name, text.slice(start, m.index)); name = null; } if (depth < 0) depth = 0; }
+    else { if (m[1] === "define" && depth === 0) { const nm = /^\s*"([^"]+)"/.exec(m[2]); name = nm ? nm[1] : null; start = m.index + m[0].length; } depth++; }
+  }
+}
+function tplTerm(tok, ctx, d){
+  if (!tok) return "";
+  if (tok.length >= 2 && (tok[0] === '"' || tok[0] === "'" || tok[0] === "`") && tok[tok.length - 1] === tok[0]) return tok.slice(1, -1);
+  if (/^-?\d+(\.\d+)?$/.test(tok)) return tok;
+  if (tok[0] === "(" && tok[tok.length - 1] === ")") return tplAction(tok.slice(1, -1), ctx, d);
+  const t = tok.replace(/^\$/, "");
+  if (t.startsWith(".Values.")) return tplLookup(ctx.values, t.slice(8));
+  if (t === ".Chart.Name") return ctx.name;
+  if (t === ".Chart.AppVersion") return ctx.appVersion;
+  if (t === ".Chart.Version") return ctx.version;
+  return "";
+}
+function tplInclude(name, ctx, d){
+  if (/\.fullname$/.test(name)) return tplLookup(ctx.values, "fullnameOverride") || tplLookup(ctx.values, "nameOverride") || ctx.name;
+  if (/\.name$/.test(name)) return tplLookup(ctx.values, "nameOverride") || ctx.name;
+  if (ctx.helpers.has(name) && d < 4) return tplText(ctx.helpers.get(name), ctx, d + 1);
+  return "";
+}
+function tplCall(toks, ctx, d){
+  if (!toks.length) return "";
+  const [h, ...a] = toks;
+  if (h === "default") return tplCall(a.slice(1), ctx, d) || tplTerm(a[0], ctx, d);
+  if (h === "printf") { const fmt = tplTerm(a[0], ctx, d), args = a.slice(1).map(x => tplTerm(x, ctx, d)); let i = 0; return fmt.replace(/%%|%[-+# 0-9.]*[svdqf]/g, m => m === "%%" ? "%" : (i < args.length ? args[i++] : "")); }
+  if (h === "include" || h === "template") return tplInclude(tplTerm(a[0], ctx, d), ctx, d);
+  if (h === "tpl") return d < 4 ? tplText(tplTerm(a[0], ctx, d), ctx, d + 1) : "";
+  if (h === "required") return tplTerm(a[1], ctx, d);
+  if (h === "coalesce") { for (const x of a) { const v = tplTerm(x, ctx, d); if (v) return v; } return ""; }
+  if (["quote", "squote", "toString", "trim"].includes(h)) return tplTerm(a[0], ctx, d).trim();
+  if (h === "lower") return tplTerm(a[0], ctx, d).toLowerCase();
+  if (h === "upper") return tplTerm(a[0], ctx, d).toUpperCase();
+  return tplTerm(h, ctx, d);
+}
+function tplAction(inner, ctx, d){
+  inner = inner.trim();
+  if (!inner || inner.startsWith("/*") || inner.includes(":=")) return "";
+  if (TPL_CTRL.has(inner.split(/\s+/)[0])) return "";
+  const parts = tplSplit(inner, true);
+  let v = tplCall(tplSplit(parts[0], false), ctx, d);
+  for (const p of parts.slice(1)) {
+    const t = tplSplit(p, false), f = t[0];
+    if (f === "default") { if (!v) v = tplTerm(t[1], ctx, d); }
+    else if (f === "lower") v = v.toLowerCase();
+    else if (f === "upper") v = v.toUpperCase();
+    else if (f === "trim") v = v.trim();
+    else if (f === "trimSuffix") { const x = tplTerm(t[1], ctx, d); if (x && v.endsWith(x)) v = v.slice(0, -x.length); }
+    else if (f === "trimPrefix") { const x = tplTerm(t[1], ctx, d); if (x && v.startsWith(x)) v = v.slice(x.length); }
+    else if (f === "trunc") { const n = parseInt(tplTerm(t[1], ctx, d), 10); if (n >= 0) v = v.slice(0, n); }
+    else if (f === "replace") { const x = tplTerm(t[1], ctx, d), y = tplTerm(t[2], ctx, d); if (x) v = v.split(x).join(y); }
+  }
+  return v;
+}
+function tplFirstBranch(text){   // keep only the first branch of if/else (and with/range … else)
+  let out = "", pos = 0; const stack = [];
+  for (const m of text.matchAll(/\{\{-?([\s\S]*?)-?\}\}/g)) {
+    const skipping = stack.some(x => x), word = m[1].trim().split(/\s+/)[0];
+    if (!skipping) out += text.slice(pos, m.index);
+    if (["if", "with", "range", "block", "define"].includes(word)) stack.push(false);
+    else if (word === "else") { if (stack.length) stack[stack.length - 1] = true; }
+    else if (word === "end") stack.pop();
+    else if (!skipping) out += m[0];
+    pos = m.index + m[0].length;
+  }
+  if (!stack.some(x => x)) out += text.slice(pos);
+  return out;
+}
+function tplText(text, ctx, d){ return tplFirstBranch(text).replace(/\{\{-?([\s\S]*?)-?\}\}/g, (m, inner) => tplAction(inner, ctx, d)).replace(/\s+/g, ""); }
+function cleanImageRef(r){
+  r = r.replace(/["']/g, "").replace(/\/{2,}/g, "/").replace(/^\/+/, "").replace(/:+$/, "").replace(/\/+$/, "");
+  return /^[A-Za-z0-9._\/:@-]+$/.test(r) && /[A-Za-z]/.test(imageBasename(r)) ? r : "";
+}
+function tplImage(raw, ctx){
+  let v = raw.trim();
+  if (v.length >= 2 && (v[0] === '"' || v[0] === "'") && v[v.length - 1] === v[0]) v = v.slice(1, -1);
+  return cleanImageRef(tplText(v, ctx, 0));
+}
+
+/* ---------- CI files: helm --set image…, docker/kaniko/jib builds (same logic as helm_project_files.py) ---------- */
+const CI_NAMES = new Set(["Jenkinsfile", "Makefile", "makefile", "GNUmakefile", ".gitlab-ci.yml", ".gitlab-ci.yaml", "bitbucket-pipelines.yml", ".drone.yml", "cloudbuild.yaml", "cloudbuild.yml", "buildspec.yml", "Taskfile.yml", "justfile"]);
+const CI_VAR = /^\s*(?:-\s*)?(?:export\s+|def\s+|env\.|ENV\s+|ARG\s+|set\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*(?::=|\?=|=|:)\s*["']?([^"'\s#]+)["']?\s*$/;
+const CI_VALUE_OPTS = new Set(["--build-arg", "--target", "--platform", "--label", "--cache-from", "--cache-to", "--secret", "--progress", "--network", "--ssh", "-o", "--output", "--iidfile", "--add-host", "--build-context"]);
+function isCiFile(p){
+  const b = baseName(p), parts = p.split("/");
+  if (testlikePath(parts.slice(0, -1))) return false;
+  if (/\.(sh|groovy)$/.test(b)) return !parts.slice(0, -1).includes("src");
+  if (CI_NAMES.has(b) || b.startsWith("Jenkinsfile") || /^azure-pipelines.*\.ya?ml$/.test(b) || /\.gitlab-ci\.ya?ml$/.test(b) || /\.mk$/.test(b)) return true;
+  return /^(\.github\/workflows|\.gitlab|\.circleci|\.tekton|ci|\.ci|pipelines?)\//.test(p) && /\.ya?ml$/.test(b);
+}
+function ciSubst(s, vars){
+  for (let i = 0; i < 3; i++) s = s.replace(/\$\{\{\s*(?:env\.|vars\.)?(\w+)\s*\}\}|\$\{(?:env\.)?(\w+)\}|\$\((\w+)\)|\$(\w+)/g, (m, a, b, c, e) => { const k = a || b || c || e; return vars.has(k) ? vars.get(k) : m; });
+  return s.replace(/\$\{\{[^}]*\}\}|\$\{[^}]*\}|\$\([^)]*\)|\$\w+/g, "").replace(/^["']+|["']+$/g, "");
+}
+function ciTokens(s){
+  const out = []; let cur = "", q = null, has = false;
+  for (const ch of s) {
+    if (q) { if (ch === q) q = null; else cur += ch; continue; }
+    if (ch === '"' || ch === "'") { q = ch; has = true; continue; }
+    if (/\s/.test(ch)) { if (cur || has) out.push(cur); cur = ""; has = false; continue; }
+    cur += ch;
+  }
+  if (cur || has) out.push(cur);
+  return out;
+}
+function ciBase(file){ const b = baseName(file); return /^(Makefile|makefile|GNUmakefile)$/.test(b) || /\.mk$/.test(b) ? dirName(file) : ""; }
+function ciDir(path, file, vars, extra){
+  let c = ciSubst(path, vars).replace(/^dir:\/\//, "");
+  const bases = [...new Set([ciBase(file), ...(extra !== undefined && extra !== null ? [extra] : []), dirName(file), ""])];
+  for (const b of bases) { const r = normPath(join(b, c)); if (r !== null && (r === "" || state.dirSet.has(r))) return r; }
+  return null;
+}
+function ciFilePath(path, file, vars, ctxDir){
+  const c = ciSubst(path, vars);
+  const bases = [...new Set([ciBase(file), ...(ctxDir !== null && ctxDir !== undefined ? [ctxDir] : []), dirName(file), ""])];
+  for (const b of bases) { const r = normPath(join(b, c)); if (r !== null && state.byPath.has(r)) return r; }
+  return null;
+}
+async function ciDockerTarget(dockerfile, ctx, file, vars){
+  const ctxDir = ctx === null ? "" : ciDir(ctx, file, vars);
+  let df = dockerfile ? ciFilePath(dockerfile, file, vars, ctxDir) : null;
+  if (!df && ctxDir !== null) { const cand = join(ctxDir, "Dockerfile"); if (state.byPath.has(cand)) df = cand; }
+  if (df) {
+    const text = await readText(df) || "";
+    for (const ln of text.split("\n")) {
+      const m = /^\s*(?:COPY|ADD)\s+(.*)$/i.exec(ln); if (!m) continue;
+      const toks = ciTokens(m[1]); if (toks.some(t => t.startsWith("--from"))) continue;
+      const srcs = toks.filter(t => !t.startsWith("--")).slice(0, -1);
+      for (const src of srcs) {
+        const k = src.search(/(^|\/)(target|build\/libs)\//); if (k < 0) continue;
+        const prefix = src.slice(0, k).replace(/^\.\//, "");
+        const md = normPath(join(ctxDir || "", prefix));
+        if (md !== null && (md === "" || state.dirSet.has(md))) return md;
+      }
+    }
+    return dirName(df);
+  }
+  return ctxDir;
+}
+async function ciScan(files){
+  const images = new Map(), hints = new Map();
+  const hint = (ref, target) => { const base = imageBasename(cleanImageRef(ref)); if (base && target !== null && target !== undefined && !hints.has(base)) hints.set(base, target); };
+  for (const file of files.filter(isCiFile).sort(cmp)) {
+    const text = await readText(file, 2 * 1048576); if (text == null) continue;
+    const raw = text.split("\n"), vars = new Map();
+    for (const ln of raw) { const m = CI_VAR.exec(ln); if (m && !vars.has(m[1])) vars.set(m[1], m[2]); }
+    const logical = [];
+    for (let i = 0; i < raw.length; i++) { let ln = raw[i]; const start = i + 1; while (/\\\s*$/.test(ln) && i + 1 < raw.length) { ln = ln.replace(/\\\s*$/, " ") + raw[++i]; } logical.push([ln.replace(/\$\{\{([^}]*)\}\}/g, (m, x) => "${{" + x.replace(/\s+/g, "") + "}}"), start]); }
+    for (const [ln, lineNo] of logical) {
+      for (const m of ln.matchAll(/--set(?:-string)?(?:=|\s+)(?:"([^"]*)"|'([^']*)'|(\S+))/g)) {
+        for (const kv of (m[1] ?? m[2] ?? m[3]).split(",")) {
+          const i = kv.indexOf("="); if (i <= 0) continue;
+          const key = kv.slice(0, i).trim().toLowerCase(), segs = key.split("."), last = segs[segs.length - 1];
+          if (!(key === "image" || (["repository", "image", "name", "repo"].includes(last) && segs.some(x => x.includes("image"))))) continue;
+          const img = cleanImageRef(ciSubst(kv.slice(i + 1).trim(), vars));
+          if (img) { if (!images.has(img)) images.set(img, []); images.get(img).push({text: `${file}:${lineNo}`, file, line: lineNo}); }
+        }
+      }
+      const db = /\b(?:docker|podman|nerdctl|buildah)\s+(?:buildx\s+)?(?:build|bud)\b(.*)$/.exec(ln);
+      if (db) {
+        const toks = ciTokens(db[1]), tags = []; let dfile = null, ctx = null;
+        for (let i = 0; i < toks.length; i++) {
+          const t = toks[i];
+          if (["&&", "||", ";", "|"].includes(t)) break;
+          if (t === "-t" || t === "--tag") tags.push(toks[++i] || "");
+          else if (t.startsWith("--tag=")) tags.push(t.slice(6));
+          else if (t === "-f" || t === "--file") dfile = toks[++i] || null;
+          else if (t.startsWith("--file=")) dfile = t.slice(7);
+          else if (CI_VALUE_OPTS.has(t)) i++;
+          else if (t.startsWith("-")) continue;
+          else ctx = t.replace(/;+$/, "");
+        }
+        if (tags.length) { const target = await ciDockerTarget(dfile, ctx, file, vars); for (const t of tags) hint(ciSubst(t, vars), target); }
+      }
+      if (/--destination\b/.test(ln)) {
+        const val = rx => { const m = rx.exec(ln); return m ? ciTokens(m[1])[0] || null : null; };
+        const ctx = val(/--context(?:=|\s+)(\S+)/), df = val(/--dockerfile(?:=|\s+)(\S+)/);
+        const target = await ciDockerTarget(df, ctx === null ? "." : ctx, file, vars);
+        for (const m of ln.matchAll(/--destination(?:=|\s+)(\S+)/g)) hint(ciSubst(ciTokens(m[1])[0] || "", vars), target);
+      }
+      const jm = /-D(?:jib\.to\.image|image|spring-boot\.build-image\.imageName)=(\S+)/.exec(ln);
+      if (jm) {
+        let target = "";
+        const pl = /(?:\s-pl|--projects)(?:=|\s+)(\S+)/.exec(ln), pf = /\s-f(?:=|\s+)(\S+)/.exec(ln), gt = /(?:^|\s):?([\w-]+(?::[\w-]+)*):(?:jib|jibDockerBuild|jibBuildTar|bootBuildImage)\b/.exec(ln);
+        if (pl) { const first = ciTokens(pl[1])[0].split(",")[0]; if (first.startsWith(":")) target = "name:" + first.slice(1); else { const d = ciDir(first, file, vars); target = d !== null ? d : "name:" + first; } }
+        else if (pf) { const fp = ciTokens(pf[1])[0]; const d = ciDir(/\.xml$/.test(fp) ? (dirName(fp) || ".") : fp, file, vars); if (d !== null) target = d; }
+        else if (gt) { const d = ciDir(gt[1].replace(/:/g, "/"), file, vars); if (d !== null) target = d; }
+        hint(ciSubst(ciTokens(jm[1])[0] || "", vars), target);
+      }
+    }
+  }
+  return {images, hints};
+}
+function ciUnit(target, units){
+  if (target.startsWith("name:")) {
+    const n = target.slice(5), rank = {maven: 0, gradle: 1, generic: 2};
+    const c = [...units.values()].filter(u => u.name === n || u.aliases.has(n.toLowerCase())).sort((a, b) => rank[a.kind] - rank[b.kind] || cmp(a.path, b.path));
+    return c.length ? c[0] : null;
+  }
+  let first = null;
+  for (let d = target; ; d = dirName(d)) {
+    const u = units.get(d);
+    if (u) { if (u.kind !== "generic" && u.packaging !== "pom") return u; if (!first && u.kind === "generic") first = u; }
+    if (d === "") break;
+  }
+  return first || {name: baseName(target) || state.rootName, path: target, kind: "generic", packaging: "jar", modules: [], deps: [], aliases: new Set()};
+}
+
 function imagesFromValues(values, where, add, findings){
   const walk = (node, path) => {
     if (node && typeof node === "object") { for (const [k, v] of Object.entries(node)) walk(v, path.concat(String(k))); return; }
@@ -701,6 +936,8 @@ async function analyseHelm(){
   let curOrigin = null;
   const addChartFile = (p, origin) => { if (!origin || typeof origin !== "object") origin = null; const rp = realOf(p); H.chartFiles.add(rp); if (!H.origin.has(rp)) H.origin.set(rp, []); H.origin.get(rp).push(origin || curOrigin || {type: "chart", chart: null}); };
   const addImg = (ref, locText, where) => { if (!H.images.has(ref)) H.images.set(ref, []); H.images.get(ref).push({text: locText, file: where.file, line: where.line || 0}); };
+  H.tplImages = new Map();
+  const addTplImg = (ref, locText, where) => { if (!H.tplImages.has(ref)) H.tplImages.set(ref, []); H.tplImages.get(ref).push({text: locText, file: where.file, line: where.line || 0}); };
   for (const C of chartDirs) {
     curOrigin = {type: "chart", chart: C};
     const inChart = p => C ? p.startsWith(C + "/") : true;
@@ -722,6 +959,9 @@ async function analyseHelm(){
     }
     const templates = files.filter(p => inChart(p) && p.slice(C ? C.length + 1 : 0).startsWith("templates/")).sort(cmp);
     const sources = [join(C, "Chart.yaml"), ...topValues, ...templates];
+    const helpers = new Map();
+    for (const t of templates) tplDefines(await readText(t) || "", helpers);
+    const tctx = {values, name: String(chartYaml.name ?? ""), appVersion: String(chartYaml.appVersion ?? ""), version: String(chartYaml.version ?? ""), helpers};
     // chart files as copied by helm_project_files.py (chart_sources + referenced files + packaged subcharts)
     for (const p of files.filter(p => dirName(p) === C && (["Chart.yaml", "values.schema.json", ".helmignore"].includes(baseName(p)) || /^values.*\.(yaml|yml)$/.test(baseName(p))))) addChartFile(p);
     templates.forEach(p => addChartFile(p));
@@ -732,7 +972,10 @@ async function analyseHelm(){
       const rel = src.slice(C ? C.length + 1 : 0);
       if (isTpl && (/^templates\/tests?\//.test(rel) || /helm\.sh\/hook["']?\s*:\s*["']?[^\n]*\btest\b/.test(text))) H.tests.push(src);
       const blank = blankActions(text), lines = blank.split("\n"), rawLines = text.split("\n");
-      if (isTpl && /\.ya?ml$/i.test(src) && !rel.split("/").some(x => x === "test" || x === "tests")) for (const m of blank.matchAll(IMAGE_LINE)) addImg(m[1], `${src}:${blank.slice(0, m.index).split("\n").length}`, {file: src, line: blank.slice(0, m.index).split("\n").length});
+      if (isTpl && /\.ya?ml$/i.test(src) && !rel.split("/").some(x => x === "test" || x === "tests")) {
+        for (const m of blank.matchAll(IMAGE_LINE)) addImg(m[1], `${src}:${blank.slice(0, m.index).split("\n").length}`, {file: src, line: blank.slice(0, m.index).split("\n").length});
+        for (const m of text.matchAll(TPL_IMAGE_RAW)) { const img = tplImage(m[1], tctx); if (img) { const line = text.slice(0, m.index).split("\n").length; addTplImg(img, `${src}:${line}`, {file: src, line}); } }
+      }
       // .Files references inside actions
       for (const m of text.matchAll(/{{[\s\S]*?}}/g)) {
         if (!/\.Files\./.test(m[0])) continue;
@@ -789,6 +1032,13 @@ async function analyseHelm(){
   }
   curOrigin = null;
   await analyseDeployRefs(H, addImg, addChartFile);
+  // images set in CI (helm --set image…) + build hints (docker/kaniko/jib → module)
+  const ci = await ciScan(state.files.map(f => f.path));
+  for (const [ref, locs] of [...ci.images.entries()].sort((a, b) => cmp(a[0], b[0]))) for (const l of locs) addImg(ref, l.text, l);
+  H.ciHints = ci.hints;
+  // image names resolved from templates – only if no image with that name was found otherwise
+  const knownBases = new Set([...H.images.keys()].map(imageBasename));
+  for (const ref of [...H.tplImages.keys()].sort(cmp)) { if (knownBases.has(imageBasename(ref))) continue; for (const l of H.tplImages.get(ref)) addImg(ref, l.text, l); }
   for (const a of H.archives) addChartFile(a.archive, {type: "archive"});
   // chart test pods (is_chart_test)
   for (const p of [...H.chartFiles]) {
@@ -1036,9 +1286,9 @@ async function indexUnits(files){
     for (const inc of text.matchAll(/include\s*\(?\s*((?:["'][^"']+["']\s*,?\s*)+)/g))
       for (const pm of inc[1].matchAll(/["']:?([^"']+)["']/g)) {
         const d = normPath(join(base, pm[1].replace(/:/g, "/")));
-        if (d !== null && state.dirSet.has(d) && !units.has(d)) units.set(d, {name: pm[1].split(":").pop(), path: d, kind: "gradle", packaging: "jar", modules: [], deps: [], aliases: new Set([pm[1].split(":").pop().toLowerCase()])});
+        if (d !== null && state.dirSet.has(d) && !units.has(d)) units.set(d, {name: pm[1].split(":").pop(), path: d, kind: "gradle", packaging: "jar", modules: [], deps: [], aliases: new Set([pm[1].split(":").pop().toLowerCase()]), groot: base});
       }
-    if (!units.has(base)) units.set(base, {name: baseName(base) || state.rootName, path: base, kind: "gradle", packaging: "jar", modules: [], deps: [], aliases: new Set([(baseName(base) || state.rootName).toLowerCase()])});
+    if (!units.has(base)) units.set(base, {name: baseName(base) || state.rootName, path: base, kind: "gradle", packaging: "jar", modules: [], deps: [], aliases: new Set([(baseName(base) || state.rootName).toLowerCase()]), groot: base});
   }
   for (const u of units.values()) if (u.kind === "gradle")
     for (const bf of ["build.gradle", "build.gradle.kts"]) {
@@ -1074,8 +1324,9 @@ async function skaffoldMap(files){
   return out;
 }
 
-function matchImage(base, units, skaf){
+function matchImage(base, units, skaf, ci){
   if (skaf.has(base)) { const ctx = skaf.get(base); return [units.get(ctx) || {name: baseName(ctx) || state.rootName, path: ctx, kind: "generic", packaging: "jar", modules: [], deps: [], aliases: new Set()}, "Skaffold"]; }
+  if (ci && ci.has(base)) { const u = ciUnit(ci.get(base), units); if (u) return [u, "CI"]; }
   const rank = {maven: 0, gradle: 1, generic: 2}, depth = p => p ? p.split("/").length : 0;
   const exact = [...units.values()].filter(u => u.aliases.has(base)).sort((a, b) => rank[a.kind] - rank[b.kind] || depth(a.path) - depth(b.path));
   if (exact.length) return [exact[0], "Name"];
@@ -1107,8 +1358,16 @@ function unitClosure(start, units, excluded){
         if (dep) { if (dep.packaging === "pom" && !dep.modules.length) parents.add(dep.path); else queue.push([dep, `dependency of ${u.name}`]); }
       }
       let p = u.parent;
-      while (p) { const pu = byGA.get(key(p[0], p[1])) || byGA.get(key("", p[1])); if (!pu || parents.has(pu.path)) break; parents.add(pu.path); p = pu.parent; }
+      while (p) {
+        const pu = byGA.get(key(p[0], p[1])) || byGA.get(key("", p[1])); if (!pu || parents.has(pu.path)) break; parents.add(pu.path);
+        for (const [g, a] of pu.deps) {   // inherited dependencies and imported BOMs of the parent
+          const dep = byGA.get(key(g, a)) || byGA.get(key("", a));
+          if (dep) { if (dep.packaging === "pom" && !dep.modules.length) parents.add(dep.path); else queue.push([dep, `dependency of ${pu.name}`]); }
+        }
+        p = pu.parent;
+      }
     } else if (u.kind === "gradle") {
+      if (u.groot !== undefined && u.groot !== null) parents.add(u.groot);   // settings, root build, wrapper, version catalog, buildSrc
       for (const [, gp] of u.deps) { const dep = byGradle.get(gp.split(":").pop()); if (dep) queue.push([dep, `dependency of ${u.name}`]); }
     }
   }
@@ -1116,6 +1375,25 @@ function unitClosure(start, units, excluded){
   return [chosen, parents];
 }
 
+/* why a file is not prod (same wording as helm_project_files.py) */
+function nonProdNote(path, unitDirs, chosen, chartTests){
+  if (chartTests.has(path)) return "Helm test pod";
+  const u = unitDirs.find(d => d === "" || path.startsWith(d + "/"));
+  if (u === undefined || !chosen.has(u)) return "not part of any deployed module";
+  const parts = (u ? path.slice(u.length + 1) : path).split("/"), name = parts[parts.length - 1], label = u || "(root)";
+  const test = (parts[0] === "src" && parts.length > 2 && TEST_SRC_DIR.test(parts[1])) || testlikePath(parts.slice(0, -1)) || TEST_FILE.test(name) || JVM_TEST_FILE.test(name);
+  return test ? `test code of ${label}` : `not production code of ${label}`;
+}
+function helmNote(H, f){ return nonProdNote(f, H.unitDirs || [], H.chosen || new Map(), H.chartTestSet || new Set()); }
+const GRADLE_ROOT_FILES = ["settings.gradle", "settings.gradle.kts", "build.gradle", "build.gradle.kts", "gradle.properties", "gradlew", "gradlew.bat",
+  "gradle/wrapper/gradle-wrapper.properties", "gradle/wrapper/gradle-wrapper.jar", "gradle/libs.versions.toml"];
+function gradleRootFiles(root, files){
+  const pre = root ? root + "/" : "";
+  if (!state.byPath.has(pre + "settings.gradle") && !state.byPath.has(pre + "settings.gradle.kts")) return [];
+  const out = GRADLE_ROOT_FILES.map(f => pre + f).filter(f => state.byPath.has(f));
+  for (const f of files) if (f.startsWith(pre + "buildSrc/") && !testlikePath(f.slice(pre.length).split("/").slice(0, -1)) && !TEST_FILE.test(baseName(f))) out.push(f);
+  return out;
+}
 function prodFilesOf(unit, units, files, stats){
   const d = unit.path, pre = d ? d + "/" : "", out = [];
   const children = [...units.keys()].filter(p => p !== d && (d === "" ? p !== "" : p.startsWith(pre)));
@@ -1172,7 +1450,7 @@ function buildImageList(H, units){
   H.imageList = [];
   for (const [ref, locs] of [...H.images.entries()].sort((a, b) => cmp(a[0], b[0]))) {
     const base = imageBasename(ref); if (!base) continue;
-    const auto = matchImage(base, units, skaf);
+    const auto = matchImage(base, units, skaf, H.ciHints);
     if (auto[0] && !units.has(auto[0].path)) units.set(auto[0].path, auto[0]);
     let [unit, how] = auto;
     if (Object.prototype.hasOwnProperty.call(map, base)) { const t = map[base]; if (t === "-") { unit = null; how = null; } else if (units.has(t)) { unit = units.get(t); how = "manual"; } }
@@ -1264,8 +1542,10 @@ function computeSel(H){
     for (const f of H.unitFiles.get(path)) if (!prod.has(f)) prod.set(f, `${path || "(root)"} – ${why}`);
   }
   for (const p of parents) { const pom = join(p, "pom.xml"); if (state.byPath.has(pom) && !prod.has(pom)) prod.set(pom, `${p || "(root)"} – parent/BOM POM`); }
+  for (const p of [...parents].sort(cmp)) for (const f of gradleRootFiles(p, H.allFiles)) if (!prod.has(f)) prod.set(f, `${p || "(root)"} – Gradle root build`);
   for (const f of H.chartFiles) if (!prod.has(f) && (H.origin.get(f) || [{type: "chart", chart: chartOfFile(H, f)}]).some(o => originActive(H, f, o))) prod.set(f, "Helm chart file");
   H.chosen = chosen; H.parents = parents; H.prodFiles = prod; H.prodStats = stats; H.excluded = excluded;
+  H.unitDirs = [...H.units.keys()].sort((a, b) => b.length - a.length || cmp(a, b)); H.chartTestSet = new Set(H.chartTests);
   H.selCount = {charts: H.charts.filter(c => chartActive(H, c.dir)).length, images: H.imageList.filter(e => e.active).length, ownImages: H.imageList.filter(e => e.active && e.unit).length};
 }
 
@@ -1541,7 +1821,7 @@ function statusButton(r, src){
 function recompute(){
   const H = state.helm, useHelm = helmFilterOn() && H && H.prodActive;
   if (H && H.units) computeSel(H);
-  state.plan = rulesPlan(state.files.map(f => f.path), state.dirs, rules, state.overrides, useHelm ? H.prodFiles : null);
+  state.plan = rulesPlan(state.files.map(f => f.path), state.dirs, rules, state.overrides, useHelm ? H.prodFiles : null, useHelm ? (f => helmNote(H, f)) : null);
   renderHelmFilter();
   renderRules(state.plan.errors);
   if (!state.files.length && !state.dirs.length) return;
