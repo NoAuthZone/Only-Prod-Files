@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Only Prod Files 1.3 – rules, Helm analysis, log</title>
+<title>Only Prod Files 1.4 – rules, Helm analysis, log</title>
 <style>
 :root{--bg:#f7f7f5;--fg:#1d1d1b;--muted:#6b6b66;--card:#fff;--line:#e3e2dc;--accent:#2f5d8a;--accentfg:#fff;
 --ok:#2e7d4f;--okbg:#e6f3ea;--warn:#9a6200;--warnbg:#fbf0dc;--crit:#b3261e;--critbg:#fbe4e2;--info:#2f5d8a;--infobg:#e4edf6;--mark:#fff1a8}
@@ -109,13 +109,13 @@ details.helm-chart>summary{cursor:pointer;padding:4px 0}
 .loc:hover{color:var(--accent)}
 footer{color:var(--muted);font-size:12px;margin-top:24px}
 </style>
-<script>const APP_VERSION = "1.3", APP_URL = "https://github.com/NoAuthZone/Only-Prod-Files";</script>
+<script>const APP_VERSION = "1.4", APP_URL = "https://github.com/NoAuthZone/Only-Prod-Files";</script>
 <script>(function(){try{var t=localStorage.getItem('opf.theme');if(t==='light'||t==='dark')document.documentElement.setAttribute('data-theme',t);}catch(e){}})();</script>
 </head>
 <body>
 <div class="theme" role="group" aria-label="Theme"><button type="button" data-theme-set="auto" title="Follow system setting">Auto</button><button type="button" data-theme-set="light">Light</button><button type="button" data-theme-set="dark">Dark</button></div>
 <main>
-<h1>Only Prod Files <span class="ver">v1.3</span></h1>
+<h1>Only Prod Files <span class="ver">v1.4</span></h1>
 <p class="sub">Load a ZIP file or folder, apply rules, analyse Helm charts and create a cleaned ZIP. Everything runs locally in your browser. · <a href="https://github.com/NoAuthZone/Only-Prod-Files" target="_blank" rel="noopener noreferrer">GitHub</a></p>
 
 <section class="card">
@@ -225,7 +225,7 @@ footer{color:var(--muted);font-size:12px;margin-top:24px}
   </div>
 </div>
 
-<footer>Rules identical to <span class="mono">helm_project_files.py --rules</span> (export via "Export rules"). Files are only deleted after confirmation and only in the loaded folder.<br>Only Prod Files v1.3 · <a href="https://github.com/NoAuthZone/Only-Prod-Files" target="_blank" rel="noopener noreferrer">github.com/NoAuthZone/Only-Prod-Files</a></footer>
+<footer>Rules identical to <span class="mono">helm_project_files.py --rules</span> (export via "Export rules"). Files are only deleted after confirmation and only in the loaded folder.<br>Only Prod Files v1.4 · <a href="https://github.com/NoAuthZone/Only-Prod-Files" target="_blank" rel="noopener noreferrer">github.com/NoAuthZone/Only-Prod-Files</a></footer>
 </main>
 
 <script>
@@ -709,6 +709,9 @@ function tplTerm(tok, ctx, d){
   if (tok[0] === "(" && tok[tok.length - 1] === ")") return tplAction(tok.slice(1, -1), ctx, d);
   const t = tok.replace(/^\$/, "");
   if (t.startsWith(".Values.")) return tplLookup(ctx.values, t.slice(8));
+  const dot = ctx.dot;
+  if (t === ".") return dot ? tplLookup(ctx.values, dot) : "";
+  if (/^\.[A-Za-z_]/.test(t) && !/^\.(Values|Chart|Release|Capabilities|Files|Template)\b/.test(t) && dot !== null && dot !== undefined) return tplLookup(ctx.values, (dot ? dot + "." : "") + t.slice(1));
   if (t === ".Chart.Name") return ctx.name;
   if (t === ".Chart.AppVersion") return ctx.appVersion;
   if (t === ".Chart.Version") return ctx.version;
@@ -717,7 +720,7 @@ function tplTerm(tok, ctx, d){
 function tplInclude(name, ctx, d){
   if (/\.fullname$/.test(name)) return tplLookup(ctx.values, "fullnameOverride") || tplLookup(ctx.values, "nameOverride") || ctx.name;
   if (/\.name$/.test(name)) return tplLookup(ctx.values, "nameOverride") || ctx.name;
-  if (ctx.helpers.has(name) && d < 4) return tplText(ctx.helpers.get(name), ctx, d + 1);
+  if (ctx.helpers.has(name) && d < 4) return tplText(ctx.helpers.get(name), {...ctx, dot: null}, d + 1);
   return "";
 }
 function tplCall(toks, ctx, d){
@@ -767,15 +770,32 @@ function tplFirstBranch(text){   // keep only the first branch of if/else (and w
   if (!stack.some(x => x)) out += text.slice(pos);
   return out;
 }
-function tplText(text, ctx, d){ return tplFirstBranch(text).replace(/\{\{-?([\s\S]*?)-?\}\}/g, (m, inner) => tplAction(inner, ctx, d)).replace(/\s+/g, ""); }
+function tplText(text, ctx, d, mark){ return tplFirstBranch(text).replace(/\{\{-?([\s\S]*?)-?\}\}/g, (m, inner) => { const v = tplAction(inner, ctx, d); return v === "" && mark ? "\u0000" : v; }).replace(/\s+/g, ""); }
 function cleanImageRef(r){
   r = r.replace(/["']/g, "").replace(/\/{2,}/g, "/").replace(/^\/+/, "").replace(/:+$/, "").replace(/\/+$/, "");
   return /^[A-Za-z0-9._\/:@-]+$/.test(r) && /[A-Za-z]/.test(imageBasename(r)) ? r : "";
 }
+function tplDot(text, idx){   // values path of "." at idx (inside {{ with .Values.x }} blocks)
+  const st = [];
+  for (const m of text.slice(0, idx).matchAll(/\{\{-?([\s\S]*?)-?\}\}/g)) {
+    const w = m[1].trim().split(/\s+/), k = w[0], outer = st.length ? st[st.length - 1] : null;
+    if (k === "with") {
+      const a = (w[1] || "").replace(/^\$(?=\.)/, ""); let path = null;
+      if (a === ".Values") path = ""; else if (a.startsWith(".Values.")) path = a.slice(8);
+      else if (/^\.[A-Za-z_]/.test(a) && !/^\.(Chart|Release|Capabilities|Files|Template)\b/.test(a) && outer !== null) path = (outer ? outer + "." : "") + a.slice(1);
+      st.push(path);
+    } else if (k === "range" || k === "define") st.push(null);
+    else if (k === "if" || k === "block") st.push(outer);
+    else if (k === "end") st.pop();
+  }
+  return st.length ? st[st.length - 1] : null;
+}
 function tplImage(raw, ctx){
   let v = raw.trim();
   if (v.length >= 2 && (v[0] === '"' || v[0] === "'") && v[v.length - 1] === v[0]) v = v.slice(1, -1);
-  return cleanImageRef(tplText(v, ctx, 0));
+  const r = tplText(v, ctx, 0, true), last = r.split("/").pop().split("@")[0].split(":")[0];
+  if (!last || last.includes("\u0000")) return "";          // the image name itself is unknown – do not guess (registry only …)
+  return cleanImageRef(r.replace(/\u0000/g, ""));
 }
 
 /* ---------- CI files: helm --set image…, docker/kaniko/jib builds (same logic as helm_project_files.py) ---------- */
@@ -890,7 +910,7 @@ async function ciScan(files){
       }
     }
   }
-  return {images, hints};
+  return {images, hints, files: files.filter(isCiFile).sort(cmp)};
 }
 function ciUnit(target, units){
   if (target.startsWith("name:")) {
@@ -936,7 +956,7 @@ async function analyseHelm(){
   let curOrigin = null;
   const addChartFile = (p, origin) => { if (!origin || typeof origin !== "object") origin = null; const rp = realOf(p); H.chartFiles.add(rp); if (!H.origin.has(rp)) H.origin.set(rp, []); H.origin.get(rp).push(origin || curOrigin || {type: "chart", chart: null}); };
   const addImg = (ref, locText, where) => { if (!H.images.has(ref)) H.images.set(ref, []); H.images.get(ref).push({text: locText, file: where.file, line: where.line || 0}); };
-  H.tplImages = new Map();
+  H.tplImages = new Map(); H.imageLines = [];
   const addTplImg = (ref, locText, where) => { if (!H.tplImages.has(ref)) H.tplImages.set(ref, []); H.tplImages.get(ref).push({text: locText, file: where.file, line: where.line || 0}); };
   for (const C of chartDirs) {
     curOrigin = {type: "chart", chart: C};
@@ -974,7 +994,15 @@ async function analyseHelm(){
       const blank = blankActions(text), lines = blank.split("\n"), rawLines = text.split("\n");
       if (isTpl && /\.ya?ml$/i.test(src) && !rel.split("/").some(x => x === "test" || x === "tests")) {
         for (const m of blank.matchAll(IMAGE_LINE)) addImg(m[1], `${src}:${blank.slice(0, m.index).split("\n").length}`, {file: src, line: blank.slice(0, m.index).split("\n").length});
-        for (const m of text.matchAll(TPL_IMAGE_RAW)) { const img = tplImage(m[1], tctx); if (img) { const line = text.slice(0, m.index).split("\n").length; addTplImg(img, `${src}:${line}`, {file: src, line}); } }
+        const plainAt = new Map();
+        for (const m of blank.matchAll(IMAGE_LINE)) plainAt.set(blank.slice(0, m.index).split("\n").length, m[1]);
+        const tplAt = new Map();
+        for (const m of text.matchAll(TPL_IMAGE_RAW)) { const img = tplImage(m[1], {...tctx, dot: tplDot(text, m.index)}); const line = text.slice(0, m.index).split("\n").length; tplAt.set(line, img); if (img) addTplImg(img, `${src}:${line}`, {file: src, line}); }
+        for (const m of text.matchAll(/^[ \t]*-?[ \t]*image:[ \t]*(.*)$/gm)) {
+          const line = text.slice(0, m.index).split("\n").length;
+          const plain = plainAt.has(line) && imageBasename(plainAt.get(line)) ? plainAt.get(line) : "", tpl = tplAt.get(line) || "";
+          H.imageLines.push({chart: info.name, file: src, line, raw: m[0].trim().slice(0, 200), result: tpl || plain, kind: tpl ? "template" : plain ? "plain" : "none"});
+        }
       }
       // .Files references inside actions
       for (const m of text.matchAll(/{{[\s\S]*?}}/g)) {
@@ -1035,7 +1063,7 @@ async function analyseHelm(){
   // images set in CI (helm --set image…) + build hints (docker/kaniko/jib → module)
   const ci = await ciScan(state.files.map(f => f.path));
   for (const [ref, locs] of [...ci.images.entries()].sort((a, b) => cmp(a[0], b[0]))) for (const l of locs) addImg(ref, l.text, l);
-  H.ciHints = ci.hints;
+  H.ciHints = ci.hints; H.ciFiles = ci.files; H.ciSetImages = [...ci.images.keys()];
   // image names resolved from templates – only if no image with that name was found otherwise
   const knownBases = new Set([...H.images.keys()].map(imageBasename));
   for (const ref of [...H.tplImages.keys()].sort(cmp)) { if (knownBases.has(imageBasename(ref))) continue; for (const l of H.tplImages.get(ref)) addImg(ref, l.text, l); }
@@ -1923,6 +1951,44 @@ function locLink(where, label){
   const t = label || (where.line ? `${where.file}:${where.line}` : where.file);
   return el("span", {class: "loc mono", title: "View file", onclick: () => showFile(where.file, where.line)}, t);
 }
+/* ---------- diagnostics: why an image was (not) found ---------- */
+function imageLinesSection(H){
+  const lines = H.imageLines || [], bad = lines.filter(l => !l.result);
+  return det("sec:imglines", bad.length > 0 && !H.imageList.some(e => e.unit), [el("b", {text: "Image lines in templates"}), " ",
+      badge(`${lines.length - bad.length} resolved`, "b-ok"), " ", bad.length ? badge(`${bad.length} not resolved`, "b-warn") : null],
+    el("p", {class: "hint", text: "Every image: line of the chart templates and what the tool made of it. 'not resolved' means the name comes from somewhere the tool cannot see (e.g. a CI variable) or from a pattern it does not understand yet – use 'Module (code to load)' in All images, or send the diagnostics."}),
+    el("div", {class: "row"}, el("button", {type: "button", text: "Copy diagnostics", title: "Text summary of charts, image lines, CI files and values keys – check it and anonymise before sending", onclick: async () => {
+      const text = imageDiagnostics(H), ok = await copyText(text);
+      logEvent(ok ? "Image diagnostics copied to the clipboard" : "Image diagnostics could not be copied – written to the browser console");
+      if (!ok) { console.log(text); alert("Copy failed. The diagnostics are in the browser console (F12)."); }
+      else alert("Image diagnostics copied to the clipboard. Please check and anonymise before sending.");
+    }})),
+    hTable(["Status", "Chart", "Location", "Line", "Result"], [...bad, ...lines.filter(l => l.result)].map(l => [
+      l.result ? badge(l.kind === "template" ? "resolved" : "found", "b-ok") : badge("not resolved", "b-warn"), l.chart,
+      locLink({file: l.file, line: l.line}), el("span", {class: "mono small", text: l.raw}), el("span", {class: "mono", text: l.result || "—"})]), "No image lines in the templates."));
+}
+function imageDiagnostics(H){
+  const out = [`Only Prod Files ${APP_VERSION} – image diagnostics`, `Source: ${sourceName()} · ${state.files.length} files · skip list: ${[...skipSet()].join(", ")}`, ""];
+  out.push(`Charts (${H.charts.length}):`); for (const c of H.charts) out.push(`  ${c.name}  (${c.dir})`);
+  const lines = H.imageLines || [];
+  out.push("", `Image lines in templates (${lines.length}, ${lines.filter(l => !l.result).length} not resolved):`);
+  for (const l of [...lines].sort((a, b) => (a.result ? 1 : 0) - (b.result ? 1 : 0) || cmp(a.file, b.file) || a.line - b.line)) out.push(`  [${l.result ? "ok" : "NOT RESOLVED"}] ${l.file}:${l.line}  ${l.raw}${l.result ? "  =>  " + l.result : ""}`);
+  out.push("", "values keys that contain 'image':");
+  for (const c of H.charts) for (const v of c.valuesData || []) {
+    const keys = [];
+    const walk = (n, p) => { if (n && typeof n === "object") { for (const [k, x] of Object.entries(n)) walk(x, p.concat(k)); return; } if (p.some(x => /image/i.test(x))) keys.push(`${p.join(".")} = ${n === "" || n === null ? "(empty)" : "(set)"}`); };
+    walk(v.data, []); if (keys.length) { out.push(`  ${v.file}`); keys.slice(0, 40).forEach(k => out.push("    " + k)); }
+  }
+  out.push("", `Images found (${H.imageList.length}, own ${H.imageList.filter(e => e.unit).length}):`);
+  for (const e of H.imageList) out.push(`  ${e.ref}  ->  ${e.unit ? (e.unit.path || "(root)") + " (" + e.how + ")" : "no source"}  [${(e.allLocs[0] || {}).text || ""}]`);
+  out.push("", `CI files read (${(H.ciFiles || []).length}): ${(H.ciFiles || []).join(", ") || "none"}`);
+  out.push(`Images from helm --set in CI: ${(H.ciSetImages || []).join(", ") || "none"}`);
+  out.push(`Build hints from CI (image -> module dir): ${[...(H.ciHints || new Map()).entries()].map(([k, v]) => k + " -> " + (v || "(root)")).join(", ") || "none"}`);
+  out.push(`Modules found (${H.units ? H.units.size : 0}): ${H.units ? [...H.units.values()].map(u => (u.path || "(root)") + ":" + u.kind).sort(cmp).join(", ") : ""}`);
+  if (H.generators && H.generators.length) out.push(`Chart generators (chart created at build time): ${H.generators.map(g => g.file || g).join(", ")}`);
+  if (H.skipped && H.skipped.length) out.push(`Charts in skipped folders: ${H.skipped.join(", ")}`);
+  return out.join("\n");
+}
 function hTable(headers, rows, empty){
   if (!rows.length) return el("p", {class: "muted", text: empty || "No entries."});
   return el("div", {class: "tw", style: "max-height:380px"}, el("table", {}, el("thead", {}, el("tr", {}, ...headers.map(h => el("th", {text: h})))),
@@ -2225,6 +2291,7 @@ function renderHelm(){
         el("span", {class: "mono", text: i.ref}), moduleSelect(H, i),
         i.unit ? badge(i.how, i.how === "manual" ? "b-info" : i.how.startsWith("fuzzy") ? "b-warn" : "b-ok") : badge("no source"),
         el("span", {}, ...i.locs.slice(0, 2).map((l, k) => [k ? el("br") : null, locLink({file: l.file, line: l.line})]), !i.active && selOn("img:" + i.key) ? [" ", badge("source deselected", "b-keep")] : null)]))),
+    imageLinesSection(H),
     det("sec:paths", false, [el("b", {text: "Paths in the container"}), " ", badge(`${H.fs.size} filesystem · ${H.urls.size} URL`, "b-keep"), sens ? [" ", badge(`${sens} sensitive`, "b-crit")] : null],
       hTable(["Path", "Location"], [...H.fs.entries()].sort((a, b) => cmp(a[0], b[0])).map(([p, locs]) => [el("span", {}, el("span", {class: "mono", text: p}), SENSITIVE_PATH.test(p) ? [" ", badge("sensitive", "b-crit")] : null),
         el("span", {}, ...locs.slice(0, 3).map((l, k) => [k ? el("br") : null, locLink(l)]))]), "No filesystem paths."),

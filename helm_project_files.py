@@ -44,11 +44,11 @@ code that actually runs:
 Static analysis only: Helm templates are not executed; third-party libraries
 are not copied, only code from the repository.
 
-Version 1.3 - https://github.com/NoAuthZone/Only-Prod-Files
+Version 1.4 - https://github.com/NoAuthZone/Only-Prod-Files
 """
 from __future__ import annotations
 
-__version__ = "1.3"
+__version__ = "1.4"
 PROJECT_URL = "https://github.com/NoAuthZone/Only-Prod-Files"
 
 import argparse
@@ -955,6 +955,11 @@ def _tpl_term(tok, ctx, d) -> str:
     t = tok[1:] if tok.startswith("$") else tok
     if t.startswith(".Values."):
         return _tpl_lookup(ctx["values"], t[8:])
+    dot = ctx.get("dot")
+    if t == ".":
+        return _tpl_lookup(ctx["values"], dot) if dot else ""
+    if re.match(r"\.[A-Za-z_]", t) and not re.match(r"\.(Values|Chart|Release|Capabilities|Files|Template)\b", t) and dot is not None:
+        return _tpl_lookup(ctx["values"], (dot + "." if dot else "") + t[1:])
     return {".Chart.Name": ctx["name"], ".Chart.AppVersion": ctx["appVersion"], ".Chart.Version": ctx["version"]}.get(t, "")
 
 
@@ -964,7 +969,7 @@ def _tpl_include(name, ctx, d) -> str:
     if name.endswith(".name"):
         return _tpl_lookup(ctx["values"], "nameOverride") or ctx["name"]
     if name in ctx["helpers"] and d < 4:
-        return _tpl_text(ctx["helpers"][name], ctx, d + 1)
+        return _tpl_text(ctx["helpers"][name], dict(ctx, dot=None), d + 1)
     return ""
 
 
@@ -1065,8 +1070,11 @@ def _tpl_first_branch(text: str) -> str:
     return "".join(out)
 
 
-def _tpl_text(text: str, ctx, d) -> str:
-    return re.sub(r"\s+", "", re.sub(r"\{\{-?([\s\S]*?)-?\}\}", lambda m: _tpl_action(m.group(1), ctx, d), _tpl_first_branch(text)))
+def _tpl_text(text: str, ctx, d, mark: bool = False) -> str:
+    def one(m):
+        v = _tpl_action(m.group(1), ctx, d)
+        return "\x00" if v == "" and mark else v
+    return re.sub(r"\s+", "", re.sub(r"\{\{-?([\s\S]*?)-?\}\}", one, _tpl_first_branch(text)))
 
 
 def clean_image_ref(r: str) -> str:
@@ -1078,7 +1086,11 @@ def tpl_image(raw: str, ctx) -> str:
     v = raw.strip()
     if len(v) >= 2 and v[0] in "\"'" and v[-1] == v[0]:
         v = v[1:-1]
-    return clean_image_ref(_tpl_text(v, ctx, 0))
+    r = _tpl_text(v, ctx, 0, True)
+    last = r.split("/")[-1].split("@")[0].split(":")[0]
+    if not last or "\x00" in last:          # the image name itself is unknown - do not guess (registry only ...)
+        return ""
+    return clean_image_ref(r.replace("\x00", ""))
 
 
 def tpl_context(values, chart_meta, helper_texts) -> dict:
@@ -1091,9 +1103,36 @@ def tpl_context(values, chart_meta, helper_texts) -> dict:
             "appVersion": s_(meta.get("appVersion")), "version": s_(meta.get("version")), "helpers": helpers}
 
 
+def _tpl_dot(text: str, idx: int):
+    """Values path of '.' at idx (inside {{ with .Values.x }} blocks), like tplDot in only-prod-files.html."""
+    st: list = []
+    for m in re.finditer(r"\{\{-?([\s\S]*?)-?\}\}", text[:idx]):
+        w = m.group(1).split()
+        k = w[0] if w else ""
+        outer = st[-1] if st else None
+        if k == "with":
+            a = re.sub(r"^\$(?=\.)", "", w[1] if len(w) > 1 else "")
+            path = None
+            if a == ".Values":
+                path = ""
+            elif a.startswith(".Values."):
+                path = a[8:]
+            elif re.match(r"\.[A-Za-z_]", a) and not re.match(r"\.(Chart|Release|Capabilities|Files|Template)\b", a) and outer is not None:
+                path = (outer + "." if outer else "") + a[1:]
+            st.append(path)
+        elif k in ("range", "define"):
+            st.append(None)
+        elif k in ("if", "block"):
+            st.append(outer)
+        elif k == "end":
+            if st:
+                st.pop()
+    return st[-1] if st else None
+
+
 def tpl_images_from(text: str, where: str, ctx) -> None:
     for m in TPL_IMAGE_RAW.finditer(text):
-        img = tpl_image(m.group(1), ctx)
+        img = tpl_image(m.group(1), dict(ctx, dot=_tpl_dot(text, m.start())))
         if img:
             TPL_CANDIDATES.setdefault(img, set()).add(f"{where}:{text.count(chr(10), 0, m.start()) + 1}")
 
