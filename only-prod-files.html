@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Only Prod Files 1.9 – rules, Helm analysis, log</title>
+<title>Only Prod Files 1.11 – rules, Helm analysis, log</title>
 <style>
 :root{--bg:#f7f7f5;--fg:#1d1d1b;--muted:#6b6b66;--card:#fff;--line:#e3e2dc;--accent:#2f5d8a;--accentfg:#fff;
 --ok:#2e7d4f;--okbg:#e6f3ea;--warn:#9a6200;--warnbg:#fbf0dc;--crit:#b3261e;--critbg:#fbe4e2;--info:#2f5d8a;--infobg:#e4edf6;--mark:#fff1a8}
@@ -109,13 +109,13 @@ details.helm-chart>summary{cursor:pointer;padding:4px 0}
 .loc:hover{color:var(--accent)}
 footer{color:var(--muted);font-size:12px;margin-top:24px}
 </style>
-<script>const APP_VERSION = "1.9", APP_URL = "https://github.com/NoAuthZone/Only-Prod-Files";</script>
+<script>const APP_VERSION = "1.11", APP_URL = "https://github.com/NoAuthZone/Only-Prod-Files";</script>
 <script>(function(){try{var t=localStorage.getItem('opf.theme');if(t==='light'||t==='dark')document.documentElement.setAttribute('data-theme',t);}catch(e){}})();</script>
 </head>
 <body>
 <div class="theme" role="group" aria-label="Theme"><button type="button" data-theme-set="auto" title="Follow system setting">Auto</button><button type="button" data-theme-set="light">Light</button><button type="button" data-theme-set="dark">Dark</button></div>
 <main>
-<h1>Only Prod Files <span class="ver">v1.9</span></h1>
+<h1>Only Prod Files <span class="ver">v1.11</span></h1>
 <p class="sub">Load a ZIP file or folder, apply rules, analyse Helm charts and create a cleaned ZIP. Everything runs locally in your browser. · <a href="https://github.com/NoAuthZone/Only-Prod-Files" target="_blank" rel="noopener noreferrer">GitHub</a></p>
 
 <section class="card">
@@ -149,6 +149,10 @@ footer{color:var(--muted);font-size:12px;margin-top:24px}
   <div id="helmFilterBox" class="helmbox">
     <label><input type="checkbox" id="optHelm"> <b>Helm filter:</b> keep only what the Helm chart deploys – chart files, the modules of deployed images and their internal dependencies, all without test code</label>
     <div class="hint" id="helmFilterInfo">Determined from the Helm chart after loading.</div>
+  </div>
+  <div id="mgFilterBox" class="helmbox">
+    <label><input type="checkbox" id="optMG"> <b>Maven/Gradle filter:</b> keep only Maven/Gradle production code – per module only what the build packages (build file, <span class="mono">src/main</span>, declared source folders), plus parent/BOM poms and the Gradle root build. With the Helm filter: only the Maven/Gradle modules of deployed images; without: every Maven/Gradle module that is not a test module</label>
+    <div class="hint" id="mgFilterInfo">Determined from pom.xml / build.gradle after loading.</div>
   </div>
   <div class="tw" style="max-height:none"><table class="rules">
     <thead><tr><th style="width:34px">On</th><th style="width:44px">#</th><th>Search term</th><th style="width:130px">Match</th><th style="width:150px">Applies to</th><th style="width:160px">Action</th><th style="width:190px">Area</th><th style="width:110px"></th></tr></thead>
@@ -225,7 +229,7 @@ footer{color:var(--muted);font-size:12px;margin-top:24px}
   </div>
 </div>
 
-<footer>Rules identical to <span class="mono">helm_project_files.py --rules</span> (export via "Export rules"). Files are only deleted after confirmation and only in the loaded folder.<br>Only Prod Files v1.9 · <a href="https://github.com/NoAuthZone/Only-Prod-Files" target="_blank" rel="noopener noreferrer">github.com/NoAuthZone/Only-Prod-Files</a></footer>
+<footer>Rules identical to <span class="mono">helm_project_files.py --rules</span> (export via "Export rules"). Files are only deleted after confirmation and only in the loaded folder.<br>Only Prod Files v1.11 · <a href="https://github.com/NoAuthZone/Only-Prod-Files" target="_blank" rel="noopener noreferrer">github.com/NoAuthZone/Only-Prod-Files</a></footer>
 </main>
 
 <script>
@@ -295,8 +299,8 @@ function compileRule(r){
   throw new Error("unknown match type " + r.match);
 }
 
-function rulesPlan(files, dirs, rules, overrides, prodMap, noteFn){
-  overrides = overrides || {}; prodMap = prodMap || null;
+function rulesPlan(files, dirs, rules, overrides, prodMap, noteFn, label){
+  overrides = overrides || {}; prodMap = prodMap || null; label = label || HELM_LABEL;
   const compiled = [], errors = [];
   rules.forEach((r, i) => {
     if (r.enabled === false) return;
@@ -353,8 +357,8 @@ function rulesPlan(files, dirs, rules, overrides, prodMap, noteFn){
     if (man === "delete") { entries.push({path: f, action: "delete", rule: "manual", manual: true, note: ""}); if (kind === "delete" || kind === "flatten") counts.set(info.dir, counts.get(info.dir) + 1); continue; }
     if (man === "keep") { entries.push({path: f, action: "keep", rule: "manual", manual: true, note: overrides[f] ? "" : "folder kept manually"}); if (kind === "delete" || kind === "flatten") partial.add(info.dir); continue; }
     if (prodMap && !prodMap.has(f) && kind !== "protect") {
-      if (!keep) { entries.push({path: f, action: "delete", rule: HELM_RULE, helm: true, note: noteFn ? noteFn(f) : "not part of any deployed module"}); if (kind === "delete" || kind === "flatten") counts.set(info.dir, counts.get(info.dir) + 1); continue; }
-      if (!kind) { entries.push({path: f, action: "rule-keep", rule: keep, note: "exception to the Helm filter"}); continue; }
+      if (!keep) { entries.push({path: f, action: "delete", rule: label.rule, helm: true, note: noteFn ? noteFn(f) : label.none}); if (kind === "delete" || kind === "flatten") counts.set(info.dir, counts.get(info.dir) + 1); continue; }
+      if (!kind) { entries.push({path: f, action: "rule-keep", rule: keep, note: label.exception}); continue; }
     }
     if (kind === "protect") entries.push({path: f, action: "keep", rule: info.rule, note: `folder ${info.dir}/ protected`});
     else if (kind === "delete") {
@@ -367,7 +371,7 @@ function rulesPlan(files, dirs, rules, overrides, prodMap, noteFn){
       else entries.push({path: f, action: "move", to, rule: info.rule, note: `from ${info.dir}/`});
     } else if (keep && del) entries.push({path: f, action: "rule-keep", rule: keep, note: `exception to ${del}`});
     else if (del) entries.push({path: f, action: "delete", rule: del, note: ""});
-    else entries.push({path: f, action: "keep", rule: null, note: prodMap ? "Helm: " + prodMap.get(f) : ""});
+    else entries.push({path: f, action: "keep", rule: null, note: prodMap ? label.prefix + prodMap.get(f) : ""});
   }
   const deletedDirs = [...deleted.keys()].sort(cmp).filter(d => !partial.has(d)).map(d => ({dir: d, files: counts.get(d), rule: deleted.get(d).rule, kind: deleted.get(d).kind}));
   const remaining = entries.filter(e => e.action !== "delete").map(e => ({from: e.path, to: e.to || e.path}));
@@ -1413,6 +1417,9 @@ async function indexUnits(files){
     if (!app && u.kind === "maven" && u.packaging !== "pom") app = APP_POM.test(await readText(join(u.path, "pom.xml"), 4 * 1048576) || "");
     if (!app && u.kind === "gradle") for (const bf of ["build.gradle", "build.gradle.kts"]) if (state.byPath.has(join(u.path, bf)) && APP_GRADLE.test(await readText(join(u.path, bf)) || "")) app = true;
     u.app = app;
+    u.srcDirs = [];   // extra source/resource folders declared in pom.xml / build.gradle (packaged like src/main)
+    if (u.kind === "maven" && state.byPath.has(join(u.path, "pom.xml"))) u.srcDirs = declaredSrcDirs(await readText(join(u.path, "pom.xml"), 4 * 1048576) || "", "maven");
+    if (u.kind === "gradle") for (const bf of ["build.gradle", "build.gradle.kts"]) if (state.byPath.has(join(u.path, bf))) u.srcDirs = [...new Set([...u.srcDirs, ...declaredSrcDirs(await readText(join(u.path, bf)) || "", "gradle")])].sort();
   }
   // Spring Boot / jib / Quarkus plugin declared in a parent pom (<build><plugins>, not pluginManagement) is inherited
   const byA = new Map();
@@ -1484,6 +1491,30 @@ function containsUnit(base, units){   // chart/container name contained in exact
   if (hits.length > 1) { const fw = hits.filter(u => u.fw); if (fw.length === 1) return fw[0]; }
   return hits.length === 1 ? hits[0] : null;
 }   // "helm create" default – the pipeline sets the real image
+const SRC_DIR_PREFIX = /^(?:\$\{(?:project\.)?basedir\}|\$\{project\.projectDir\}|\$\{projectDir\}|\$projectDir|\.)\//;
+function normSrcDir(p){
+  p = p.trim().replace(/\\/g, "/"); let q;
+  while ((q = p.replace(SRC_DIR_PREFIX, "")) !== p) p = q;
+  p = p.replace(/\/+$/, "");
+  if (!p || p.includes("$") || p.startsWith("/") || /^[A-Za-z]:/.test(p)) return null;
+  const segs = p.split("/");
+  if (segs.some(x => x === ".." || x === "." || x === "" || TEST_SRC_DIR.test(x) || TEST_DIR.test(x))) return null;
+  return p;
+}
+function declaredSrcDirs(text, kind){
+  const raw = new Set();
+  if (kind === "maven") {
+    const t = text.replace(/<!--[\s\S]*?-->/g, "");
+    for (const m of t.matchAll(/<(sourceDirectory|warSourceDirectory)>\s*([^<]+?)\s*</g)) raw.add(m[2]);
+    for (const b of t.matchAll(/<resources>([\s\S]*?)<\/resources>/g)) for (const m of b[1].matchAll(/<directory>\s*([^<]+?)\s*</g)) raw.add(m[1]);
+    for (const b of t.matchAll(/<sources>([\s\S]*?)<\/sources>/g)) for (const m of b[1].matchAll(/<source>\s*([^<]+?)\s*</g)) raw.add(m[1]);
+  } else {
+    for (const line of text.split("\n")) if (/\bsrcDirs?\b/.test(line)) for (const m of line.matchAll(/["']([^"']+)["']/g)) raw.add(m[1]);
+  }
+  const out = new Set();
+  for (const r of raw) { const p = normSrcDir(r); if (p && p !== "src/main" && !p.startsWith("src/main/")) out.add(p); }
+  return [...out].sort();
+}
 const APP_POM = /jib-maven-plugin|spring-boot-maven-plugin|quarkus-maven-plugin|<packaging>\s*war\s*</;
 const APP_GRADLE = /org\.springframework\.boot|com\.google\.cloud\.tools\.jib|io\.quarkus|["']application["']|^\s*application\s*$|\bapplication\s*\{|["']war["']|^\s*war\s*$/m;
 /* images that only the pipeline knows: unresolved image lines → container / chart name → module; or the only application of the repo */
@@ -1574,15 +1605,27 @@ function unitClosure(start, units, excluded){
 }
 
 /* why a file is not prod (same wording as helm_project_files.py) */
-function nonProdNote(path, unitDirs, chosen, chartTests){
+function nonProdNote(path, unitDirs, chosen, chartTests, mgUnits, onlyMg){
   if (chartTests.has(path)) return "Helm test pod";
   const u = unitDirs.find(d => d === "" || path.startsWith(d + "/"));
-  if (u === undefined || !chosen.has(u)) return "not part of any deployed module";
+  if (u !== undefined && !chosen.has(u) && mgUnits) {
+    const lab = u || "(root)";
+    if (!mgUnits.has(u)) return `not a Maven/Gradle module (${lab})`;
+    if (onlyMg) {
+      const segs = u.split("/").filter(Boolean);
+      if (segs.length && (TESTLIKE_NAME.test(segs[segs.length - 1]) || testlikePath(segs))) return `test module (${lab})`;
+      if (!(u ? path.slice(u.length + 1) : path).startsWith("src/")) return `not production code of ${lab}`;
+    }
+  }
+  if (u === undefined || !chosen.has(u)) return onlyMg ? "not part of any Maven/Gradle module" : "not part of any deployed module";
   const parts = (u ? path.slice(u.length + 1) : path).split("/"), name = parts[parts.length - 1], label = u || "(root)";
   const test = (parts[0] === "src" && parts.length > 2 && TEST_SRC_DIR.test(parts[1])) || testlikePath(parts.slice(0, -1)) || TEST_FILE.test(name) || JVM_TEST_FILE.test(name);
-  return test ? `test code of ${label}` : `not production code of ${label}`;
+  if (test) return `test code of ${label}`;
+  if (parts[0] === "src" && parts.length > 1 && !(parts.length > 2 && parts[1] === "main")) return `not packaged by Maven/Gradle (${label})`;
+  return `not production code of ${label}`;
 }
-function helmNote(H, f){ return nonProdNote(f, H.unitDirs || [], H.chosen || new Map(), H.chartTestSet || new Set()); }
+function helmNote(H, f){ return nonProdNote(f, H.unitDirs || [], H.chosen || new Map(), H.chartTestSet || new Set(), mgFilterOn() ? H.mgUnits : null, false); }
+function mgNote(H, f){ return nonProdNote(f, H.unitDirs || [], H.mgChosen || new Map(), new Set(), H.mgUnits, true); }
 const GRADLE_ROOT_FILES = ["settings.gradle", "settings.gradle.kts", "build.gradle", "build.gradle.kts", "gradle.properties", "gradlew", "gradlew.bat",
   "gradle/wrapper/gradle-wrapper.properties", "gradle/wrapper/gradle-wrapper.jar", "gradle/libs.versions.toml"];
 function gradleRootFiles(root, files){
@@ -1592,27 +1635,31 @@ function gradleRootFiles(root, files){
   for (const f of files) if (f.startsWith(pre + "buildSrc/") && !testlikePath(f.slice(pre.length).split("/").slice(0, -1)) && !TEST_FILE.test(baseName(f))) out.push(f);
   return out;
 }
-function prodFilesOf(unit, units, files, stats){
+function prodFilesOf(unit, units, files, stats, strict){
   const d = unit.path, pre = d ? d + "/" : "", out = [];
   const children = [...units.keys()].filter(p => p !== d && (d === "" ? p !== "" : p.startsWith(pre)));
   const inChild = f => children.some(c => f.startsWith(c + "/"));
   const under = files.filter(f => f.startsWith(pre));
   const isBuild = n => n.toLowerCase().startsWith("dockerfile") || n.endsWith(".dockerfile") || BUILD_FILE_RX.some(rx => rx.test(n));
   const standard = state.dirSet.has(join(d, "src/main"));
-  if ((unit.kind === "maven" || unit.kind === "gradle") && standard) {
+  // Maven/Gradle: only what the build packages - src/main plus source/resource folders declared in pom.xml / build.gradle
+  const roots = ["src/main", ...(unit.srcDirs || [])];
+  if ((unit.kind === "maven" || unit.kind === "gradle") && (standard || roots.length > 1)) {
     for (const f of under) {
       const rel = f.slice(pre.length), parts = rel.split("/");
       if (parts.length === 1) { if (isBuild(rel) || rel === "lombok.config") out.push(f); continue; }
-      if (parts[0] !== "src") continue;
-      if (parts.length === 2) { out.push(f); continue; }
-      if (TEST_SRC_DIR.test(parts[1])) { stats.testDirs.add(join(d, "src/" + parts[1])); continue; }
+      if (parts[0] === "src" && parts.length > 2 && TEST_SRC_DIR.test(parts[1])) { stats.testDirs.add(join(d, "src/" + parts[1])); continue; }
+      const r = roots.find(x => rel.startsWith(x + "/"));
+      if (r === undefined) continue;
       if (inChild(f)) continue;
-      if (parts.slice(2, -1).some(x => NOISE_DIRS.has(x))) continue;
+      if (rel.slice(r.length + 1).split("/").slice(0, -1).some(x => NOISE_DIRS.has(x))) continue;
       if (TEST_FILE.test(parts[parts.length - 1])) { stats.testFiles++; continue; }
       out.push(f);
     }
     return out;
   }
+  if (strict && (unit.kind === "maven" || unit.kind === "gradle"))   // Maven/Gradle filter: no packaged sources -> build file and Dockerfile only
+    return under.filter(f => { const rel = f.slice(pre.length); return !rel.includes("/") && (isBuild(rel) || rel === "lombok.config"); });
   for (const f of under) {
     if (inChild(f)) continue;
     const parts = f.slice(pre.length).split("/"), dirs = parts.slice(0, -1);
@@ -1733,25 +1780,71 @@ function originActive(H, f, o){
 function computeSel(H){
   if (!H.units) return;
   const excluded = new Set([...H.units.keys()].filter(p => !selOn("m:" + p)));
+  const mg = mgFilterOn(), isMG = u => u.kind === "maven" || u.kind === "gradle";
   const start = [];
-  for (const e of H.imageList) { e.active = imageActive(H, e); if (e.active && e.unit && !start.includes(e.unit) && !excluded.has(e.unit.path)) start.push(e.unit); }
+  for (const e of H.imageList) { e.active = imageActive(H, e); if (e.active && e.unit && !start.includes(e.unit) && !excluded.has(e.unit.path) && (!mg || isMG(e.unit))) start.push(e.unit); }
   const [chosen, parents] = unitClosure(start, H.units, excluded);
   for (const p of [...parents]) if (excluded.has(p)) parents.delete(p);
+  if (mg) for (const p of [...chosen.keys()]) if (!isMG(H.units.get(p))) chosen.delete(p);   // Maven/Gradle filter: other module kinds are not taken over
+  const filesOf = (path, strict) => {   // cached per module; strict = Maven/Gradle filter
+    const k = (strict ? "1" : "0") + path;
+    if (!H.unitFiles.has(k)) { const st = {testDirs: new Set(), testFiles: 0}; H.unitFiles.set(k, prodFilesOf(H.units.get(path), H.units, H.allFiles, st, strict)); H.unitStats.set(k, st); }
+    return H.unitFiles.get(k);
+  };
+  // Maven/Gradle filter without Helm: every Maven/Gradle module that is not a test module (+ dependencies, parent poms, Gradle root)
+  const mgStart = [...H.units.values()].filter(u => isMG(u) && appOk(u) && !excluded.has(u.path)).sort((a, b) => cmp(a.path, b.path));
+  const [mgChosen, mgParents] = unitClosure(mgStart, H.units, excluded);
+  for (const p of [...mgParents]) if (excluded.has(p)) mgParents.delete(p);
+  for (const p of [...mgChosen.keys()]) if (!isMG(H.units.get(p))) mgChosen.delete(p);
+  const mgProd = new Map();
+  for (const [path, why] of mgChosen) for (const f of filesOf(path, true)) if (!mgProd.has(f)) mgProd.set(f, `${path || "(root)"} – ${why === "deployed" ? "Maven/Gradle module" : why}`);
+  for (const p of mgParents) { const pom = join(p, "pom.xml"); if (state.byPath.has(pom) && !mgProd.has(pom)) mgProd.set(pom, `${p || "(root)"} – parent/BOM POM`); }
+  for (const p of [...new Set([...mgParents, ...mgChosen.keys()])].sort(cmp)) for (const f of gradleRootFiles(p, H.allFiles)) if (!mgProd.has(f)) mgProd.set(f, `${p || "(root)"} – Gradle root build`);
+  H.mgChosen = mgChosen; H.mgParents = mgParents; H.mgProd = mgProd; H.mgActive = mgChosen.size > 0;
+  H.mgUnits = new Set([...H.units.values()].filter(isMG).map(u => u.path));
   const stats = {testDirs: new Set(), testFiles: 0}, prod = new Map();
   for (const [path, why] of chosen) {
-    if (!H.unitFiles.has(path)) { const st = {testDirs: new Set(), testFiles: 0}; H.unitFiles.set(path, prodFilesOf(H.units.get(path), H.units, H.allFiles, st)); H.unitStats.set(path, st); }
-    const st = H.unitStats.get(path); st.testDirs.forEach(d => stats.testDirs.add(d)); stats.testFiles += st.testFiles;
-    for (const f of H.unitFiles.get(path)) if (!prod.has(f)) prod.set(f, `${path || "(root)"} – ${why}`);
+    const fl = filesOf(path, mg), st = H.unitStats.get((mg ? "1" : "0") + path); st.testDirs.forEach(d => stats.testDirs.add(d)); stats.testFiles += st.testFiles;
+    for (const f of fl) if (!prod.has(f)) prod.set(f, `${path || "(root)"} – ${why}`);
   }
   for (const p of parents) { const pom = join(p, "pom.xml"); if (state.byPath.has(pom) && !prod.has(pom)) prod.set(pom, `${p || "(root)"} – parent/BOM POM`); }
-  for (const p of [...parents].sort(cmp)) for (const f of gradleRootFiles(p, H.allFiles)) if (!prod.has(f)) prod.set(f, `${p || "(root)"} – Gradle root build`);
+  for (const p of [...new Set([...parents, ...chosen.keys()])].sort(cmp)) for (const f of gradleRootFiles(p, H.allFiles)) if (!prod.has(f)) prod.set(f, `${p || "(root)"} – Gradle root build`);
   for (const f of H.chartFiles) if (!prod.has(f) && (H.origin.get(f) || [{type: "chart", chart: chartOfFile(H, f)}]).some(o => originActive(H, f, o))) prod.set(f, "Helm chart file");
   H.chosen = chosen; H.parents = parents; H.prodFiles = prod; H.prodStats = stats; H.excluded = excluded;
   H.unitDirs = [...H.units.keys()].sort((a, b) => b.length - a.length || cmp(a, b)); H.chartTestSet = new Set(H.chartTests);
   H.selCount = {charts: H.charts.filter(c => chartActive(H, c.dir)).length, images: H.imageList.filter(e => e.active).length, ownImages: H.imageList.filter(e => e.active && e.unit).length};
 }
 
-const HELM_RULE = "Helm filter: not deployed", HELM_KEY = "only-prod-files.helmFilter";
+const HELM_RULE = "Helm filter: not deployed", HELM_KEY = "only-prod-files.helmFilter", MG_KEY = "only-prod-files.mavenGradleFilter";
+const HELM_LABEL = {rule: HELM_RULE, prefix: "Helm: ", exception: "exception to the Helm filter", none: "not part of any deployed module"};
+const MG_LABEL = {rule: "Maven/Gradle filter: not production code", prefix: "Maven/Gradle: ", exception: "exception to the Maven/Gradle filter", none: "not part of any Maven/Gradle module"};
+function mgFilterOn(){ try { return localStorage.getItem(MG_KEY) === "1"; } catch { return false; } }
+function setMgFilter(on, silent){
+  try { localStorage.setItem(MG_KEY, on ? "1" : "0"); } catch {}
+  if (!silent) logEvent(`Maven/Gradle filter ${on ? "switched on" : "switched off"}`);
+  recompute();
+}
+/* which filter decides what is prod: "helm" (Helm filter, optionally restricted to Maven/Gradle), "mg" (Maven/Gradle only) or null */
+function filterMode(){
+  const H = state.helm;
+  if (helmFilterOn() && H && H.prodActive) return "helm";
+  if (mgFilterOn() && H && H.units && H.mgActive) return "mg";
+  return null;
+}
+function mgUsed(){ const m = filterMode(); return m === "mg" || (m === "helm" && mgFilterOn()); }
+function renderMgFilter(){
+  const H = state.helm, box = $("mgFilterBox"), cb = $("optMG"), info = $("mgFilterInfo");
+  cb.checked = mgFilterOn();
+  if (!state.files.length) { cb.disabled = true; info.textContent = "Determined from pom.xml / build.gradle after loading."; box.classList.remove("on"); return; }
+  if (!H || !H.units) { cb.disabled = true; info.textContent = "Analysing Maven/Gradle modules …"; return; }
+  cb.disabled = !H.mgActive;
+  if (!H.mgActive) { info.textContent = "No Maven/Gradle module found – filter not applicable."; box.classList.remove("on"); return; }
+  const mode = filterMode();
+  const n = [...H.mgChosen.values()].filter(w => w === "deployed").length;
+  info.textContent = `${H.mgUnits.size} Maven/Gradle modules · without Helm: ${n} modules + ${H.mgChosen.size - n} dependencies + ${H.mgParents.size} parent POMs · ${H.mgProd.size} prod files of ${state.files.length}` +
+    (!cb.checked ? " · filter is off" : mode === "helm" ? " · active together with the Helm filter: only Maven/Gradle modules of deployed images" : " · active (Helm filter off)");
+  box.classList.toggle("on", cb.checked);
+}
 function helmFilterOn(){ try { return localStorage.getItem(HELM_KEY) !== "0"; } catch { return true; } }
 function setHelmFilter(on, silent){
   try { localStorage.setItem(HELM_KEY, on ? "1" : "0"); } catch {}
@@ -2021,10 +2114,13 @@ function statusButton(r, src){
 }
 
 function recompute(){
-  const H = state.helm, useHelm = helmFilterOn() && H && H.prodActive;
+  const H = state.helm;
   if (H && H.units) computeSel(H);
-  state.plan = rulesPlan(state.files.map(f => f.path), state.dirs, rules, state.overrides, useHelm ? H.prodFiles : null, useHelm ? (f => helmNote(H, f)) : null);
-  renderHelmFilter();
+  const mode = filterMode();
+  state.plan = rulesPlan(state.files.map(f => f.path), state.dirs, rules, state.overrides,
+    mode === "helm" ? H.prodFiles : mode === "mg" ? H.mgProd : null,
+    mode === "helm" ? (f => helmNote(H, f)) : mode === "mg" ? (f => mgNote(H, f)) : null, mode === "mg" ? MG_LABEL : HELM_LABEL);
+  renderHelmFilter(); renderMgFilter();
   renderRules(state.plan.errors);
   if (!state.files.length && !state.dirs.length) return;
   const p = state.plan, c = a => p.entries.filter(e => e.action === a).length;
@@ -2034,7 +2130,7 @@ function recompute(){
   if (p.srcMain.length) tiles.push(["deleted under src/main", p.srcMain.length, "crit"]);
   if (p.errors.length) tiles.push(["invalid rules", p.errors.length, "warn"]);
   const nHelm = p.entries.filter(e => e.helm).length;
-  if (nHelm) tiles.splice(2, 0, ["not deployed (Helm)", nHelm]);
+  if (nHelm) tiles.splice(2, 0, [filterMode() === "mg" ? "not Maven/Gradle prod" : "not deployed (Helm)", nHelm]);
   const nMan = Object.keys(state.overrides).length;
   if (nMan) tiles.push(["manual decisions", nMan, "warn"]);
   $("btnResetManual").disabled = !nMan; $("btnResetManual").textContent = `Reset manual decisions${nMan ? " (" + nMan + ")" : ""}`;
@@ -2360,7 +2456,7 @@ function sourceLabel(H, l){
 }
 function moduleNode(H, path, label, depth){
   const u = H.units.get(path); if (!u) return null;
-  const inSel = H.chosen.has(path), n = (H.unitFiles.get(path) || []).length;
+  const inSel = H.chosen.has(path), n = (H.unitFiles.get((mgFilterOn() ? "1" : "0") + path) || []).length;
   const deps = [];
   if (depth === 0) for (const [g, a] of u.deps || []) {
     const d = [...H.units.values()].find(x => x.kind === "maven" && x.name === a && (!g || !x.group || x.group === g));
@@ -2680,7 +2776,7 @@ function buildBaseline(entries, opts){
   const skipGlobs = skippedRows.map(r => r.path);
   const keep = files.filter(f => f.prod).length;
   return {format: "only-prod-files/baseline", version: 1, tool_version: APP_VERSION, tool_url: APP_URL, generated_at: new Date().toISOString().slice(0, 19) + "Z",
-    source: {zip, root: opts.root}, output_zip: opts.outputZip || null, helm_filter: !!opts.helm, rules: opts.rules,
+    source: {zip, root: opts.root}, output_zip: opts.outputZip || null, helm_filter: !!opts.helm, maven_gradle_filter: !!opts.mg, rules: opts.rules,
     skip_list: opts.skipList || [],
     summary: {files: files.length, keep, delete: files.length - keep, folders: folderRows.length, skipped_folders: skippedRows.length},
     matching: "Paths are relative to source.root. A file not listed is decided by its deepest folder in keep_globs/delete_globs; folders with status 'partial' contain both. Folders with status 'skipped' (skip list) were not read and are not prod.",
@@ -2690,7 +2786,7 @@ function buildBaseline(entries, opts){
 function browserBaseline(){
   const p = state.plan, H = state.helm;
   const entries = p.entries.map(e => ({path: e.path, keep: e.action !== "delete", target: e.to, reason: [e.rule, e.note].filter(Boolean).join(" · ")}));
-  return buildBaseline(entries, {source: sourceName(), root: state.rootName, outputZip: outName() + ".zip", helm: helmFilterOn() && H && H.prodActive,
+  return buildBaseline(entries, {source: sourceName(), root: state.rootName, outputZip: outName() + ".zip", helm: filterMode() === "helm", mg: mgUsed(),
     skipped: state.skippedDirs || [], skipList: [...skipSet()],
     rules: rules.map((r, i) => ruleLabel(i, r) + (r.enabled === false ? " (off)" : ""))});
 }
@@ -2706,6 +2802,7 @@ function ruleConfig(){
   const data = {version: 1, rules: rules.map(r => ({enabled: r.enabled !== false, term: r.term, match: r.match, scope: r.scope, action: r.action, area: r.area || "all"}))};
   if (Object.keys(state.overrides || {}).length) data.overrides = state.overrides;
   data.helmFilter = helmFilterOn();
+  if (mgFilterOn()) data.mavenGradle = true;
   const selKeys = Object.keys(state.sel || {}).filter(k => k !== "__");
   if (selKeys.length) data.helmSelection = selKeys;
   if (Object.keys(state.imgMap || {}).length) data.imageMap = state.imgMap;
@@ -2713,21 +2810,23 @@ function ruleConfig(){
 }
 function b64utf8(str){ const bytes = new TextEncoder().encode(str); let bin = ""; for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000)); return btoa(bin); }
 function pythonCommand(){
-  const cfg = ruleConfig(), H = state.helm, helm = cfg.helmFilter && H && H.prodActive;
+  const cfg = ruleConfig(), helm = filterMode() === "helm", mg = mgUsed();
   const q = v => /^[A-Za-z0-9_.\/:\\-]+$/.test(v) ? v : `"${v.replace(/"/g, '\\"')}"`;
   const repo = $("pyRepo").value.trim() || ".", out = $("pyOut").value.trim() || "only-prod";
   const parts = ["python", "helm_project_files.py", "--repo", q(repo), "--output", q(out)];
-  parts.push(helm ? "--prod-code" : "--all-files");
+  if (helm) parts.push("--prod-code");
+  if (mg) parts.push("--maven-gradle");
+  if (!helm && !mg) parts.push("--all-files");
   parts.push("--skip-dirs", `"${[...skipSet()].join(",")}"`);
   parts.push("--rules-b64", b64utf8(JSON.stringify(cfg)));
   parts.push("--zip", "--report", q(out + "-report.json"), "--baseline", q(out + "-baseline.json"), "--source-name", q(sourceName()), "--force");
-  return {cmd: parts.join(" "), cfg, helm};
+  return {cmd: parts.join(" "), cfg, helm, mg};
 }
 function showPyCmd(){
-  const {cmd, cfg, helm} = pythonCommand();
+  const {cmd, cfg, helm, mg} = pythonCommand();
   $("pyCmdBox").classList.remove("hidden"); $("pyCmd").value = cmd;
   $("pyCmdInfo").textContent = `Contains: ${cfg.rules.length} rule(s), ${Object.keys(cfg.overrides || {}).length} manual decision(s), ` +
-    `Helm filter ${helm ? "on (--prod-code)" : "off (--all-files)"}, ${(cfg.helmSelection || []).length} deselected Helm entries, ${Object.keys(cfg.imageMap || {}).length} manual image mapping(s), skipped folders. ` +
+    `Helm filter ${helm ? "on (--prod-code)" : "off"}, Maven/Gradle filter ${mg ? "on (--maven-gradle)" : "off"}${!helm && !mg ? " (--all-files)" : ""}, ${(cfg.helmSelection || []).length} deselected Helm entries, ${Object.keys(cfg.imageMap || {}).length} manual image mapping(s), skipped folders. ` +
     `The rules are base64-encoded in --rules-b64 (works in bash, PowerShell and cmd). Result: folder, ZIP, report and baseline JSON – identical to the cleaned ZIP and the baseline here.`;
   return cmd;
 }
@@ -2766,6 +2865,7 @@ drop.ondrop = async e => {
 };
 fillPresetSelect();
 $("optHelm").onchange = e => { setHelmFilter(e.target.checked); };
+$("optMG").onchange = e => { setMgFilter(e.target.checked); };
 $("presetSel").onchange = e => { if (e.target.value === "skiplist") refreshSkipPreset(); if (e.target.value) addRules(PRESETS[e.target.value]); e.target.value = ""; };
 $("skipDirs").addEventListener("input", refreshSkipPreset); refreshSkipPreset();
 $("btnAddRule").onclick = () => { rules.push(R("", "word", "files", "delete")); rulesChanged(); const inputs = document.querySelectorAll("#rulesBody input[type=text]"); if (inputs.length) inputs[inputs.length - 1].focus(); };
@@ -2773,6 +2873,7 @@ $("btnResetRules").onclick = () => { if (confirm("Remove all rules?")) { rules =
 $("btnExportRules").onclick = () => {
   const data = {version: 1, rules}; const n = Object.keys(state.overrides).length;
   if (helmFilterOn()) data.helmFilter = true;
+  if (mgFilterOn()) data.mavenGradle = true;
   if (state.sel && Object.keys(state.sel).some(k => k !== "__")) data.helmSelection = Object.keys(state.sel).filter(k => k !== "__");
   if (n) data.overrides = state.overrides;
   if (Object.keys(state.imgMap || {}).length) data.imageMap = state.imgMap;
@@ -2789,6 +2890,7 @@ $("rulesInput").onchange = async e => {
     rules = list.map(r => ({enabled: r.enabled !== false, term: String(r.term ?? ""), match: r.match, scope: r.scope, action: r.action, area: r.area || "all"}));
     rules.forEach(validAction);
     if (!Array.isArray(data) && typeof data.helmFilter === "boolean") setHelmFilter(data.helmFilter, true);
+    if (!Array.isArray(data)) setMgFilter(data.mavenGradle === true, true);
     if (!Array.isArray(data) && Array.isArray(data.helmSelection)) { state.sel = {}; data.helmSelection.forEach(k => setSel(String(k), false)); }
     if (!Array.isArray(data) && data.imageMap && typeof data.imageMap === "object") { state.imgMap = Object.fromEntries(Object.entries(data.imageMap).map(([k, v]) => [String(k), String(v)])); saveImgMap(); remapImages(); }
     if (!Array.isArray(data) && data.overrides && typeof data.overrides === "object") {

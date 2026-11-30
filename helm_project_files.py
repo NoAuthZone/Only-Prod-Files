@@ -44,11 +44,11 @@ code that actually runs:
 Static analysis only: Helm templates are not executed; third-party libraries
 are not copied, only code from the repository.
 
-Version 1.9 - https://github.com/NoAuthZone/Only-Prod-Files
+Version 1.11 - https://github.com/NoAuthZone/Only-Prod-Files
 """
 from __future__ import annotations
 
-__version__ = "1.9"
+__version__ = "1.11"
 PROJECT_URL = "https://github.com/NoAuthZone/Only-Prod-Files"
 
 import argparse
@@ -738,6 +738,7 @@ def load_rule_config(args) -> dict | None:
     return {"rules": rules,
             "overrides": {k: v for k, v in (data.get("overrides") or {}).items() if v in ("keep", "delete")},
             "helmFilter": data.get("helmFilter"),
+            "mavenGradle": data.get("mavenGradle"),
             "helmSelection": set(str(x) for x in data.get("helmSelection") or []),
             "imageMap": {str(k): str(v) for k, v in (data.get("imageMap") or {}).items()}}
 
@@ -1624,6 +1625,7 @@ class Unit:
         self.main = False                # has a main class / @SpringBootApplication in src/main
         self.fw = False                  # ... with a framework start class (@SpringBootApplication, @QuarkusMain, @MicronautApplication)
         self.aliases: set[str] = {name.lower()}
+        self.src_dirs: list[str] = []      # extra source/resource folders declared in pom.xml / build.gradle
 
 
 def _xml_child(el, tag):
@@ -1723,6 +1725,12 @@ def index_units(repo: Path, skip: set[Path]) -> dict[Path, Unit]:
             app = any((u.path / bf).is_file() and APP_GRADLE.search((u.path / bf).read_text(encoding="utf-8", errors="replace"))
                       for bf in ("build.gradle", "build.gradle.kts"))
         u.app = app
+        if u.kind == "maven" and (u.path / "pom.xml").is_file():
+            u.src_dirs = declared_src_dirs((u.path / "pom.xml").read_text(encoding="utf-8", errors="replace"), "maven")
+        if u.kind == "gradle":
+            for bf in ("build.gradle", "build.gradle.kts"):
+                if (u.path / bf).is_file():
+                    u.src_dirs = sorted(set(u.src_dirs) | set(declared_src_dirs((u.path / bf).read_text(encoding="utf-8", errors="replace"), "gradle")))
     # Spring Boot / jib / Quarkus plugin declared in a parent pom (<build><plugins>, not pluginManagement) is inherited
     relu = lambda u: "" if u.path == repo.resolve() else (u.path.relative_to(repo.resolve()).as_posix() if inside(u.path, repo) else str(u.path))
     ordered = sorted(units.values(), key=relu)
@@ -1749,6 +1757,46 @@ def index_units(repo: Path, skip: set[Path]) -> dict[Path, Unit]:
                 break
             p_ = pu.parent
     return units
+
+
+SRC_DIR_PREFIX = re.compile(r"^(?:\$\{(?:project\.)?basedir\}|\$\{project\.projectDir\}|\$\{projectDir\}|\$projectDir|\.)/")
+
+
+def norm_src_dir(p: str):
+    p = p.strip().replace("\\", "/")
+    while True:
+        q = SRC_DIR_PREFIX.sub("", p, count=1)
+        if q == p:
+            break
+        p = q
+    p = re.sub(r"/+$", "", p)
+    if not p or "$" in p or p.startswith("/") or re.match(r"^[A-Za-z]:", p):
+        return None
+    if any(x in ("..", ".", "") or TEST_SRC_DIR.match(x) or TEST_DIR.match(x) for x in p.split("/")):
+        return None
+    return p
+
+
+def declared_src_dirs(text: str, kind: str) -> list[str]:
+    """Extra source/resource folders from pom.xml / build.gradle (same as the browser)."""
+    raw = []
+    if kind == "maven":
+        t = re.sub(r"<!--[\s\S]*?-->", "", text)
+        raw += [m.group(2) for m in re.finditer(r"<(sourceDirectory|warSourceDirectory)>\s*([^<]+?)\s*<", t)]
+        for b in re.finditer(r"<resources>([\s\S]*?)</resources>", t):
+            raw += re.findall(r"<directory>\s*([^<]+?)\s*<", b.group(1))
+        for b in re.finditer(r"<sources>([\s\S]*?)</sources>", t):
+            raw += re.findall(r"<source>\s*([^<]+?)\s*<", b.group(1))
+    else:
+        for line in text.split("\n"):
+            if re.search(r"\bsrcDirs?\b", line):
+                raw += re.findall(r"[\"']([^\"']+)[\"']", line)
+    out = set()
+    for r in raw:
+        p = norm_src_dir(r)
+        if p and p != "src/main" and not p.startswith("src/main/"):
+            out.add(p)
+    return sorted(out)
 
 
 APP_POM = re.compile(r"jib-maven-plugin|spring-boot-maven-plugin|quarkus-maven-plugin|<packaging>\s*war\s*<")
@@ -2038,7 +2086,7 @@ def gradle_root_files(root: Path, repo: Path, skip: set[Path]) -> list[Path]:
     return out
 
 
-def prod_files(unit: Unit, units: dict[Path, Unit], stats: dict) -> list[Path]:
+def prod_files(unit: Unit, units: dict[Path, Unit], stats: dict, strict: bool = False) -> list[Path]:
     """Production files of one unit; child units are not entered."""
     files = []
     d = unit.path
@@ -2050,36 +2098,41 @@ def prod_files(unit: Unit, units: dict[Path, Unit], stats: dict) -> list[Path]:
 
     # like the browser: a skipped src/ or src/main/ is not there
     standard = (d / "src" / "main").is_dir() and not skip_abs(d / "src") and not skip_abs(d / "src" / "main")
-    if unit.kind in ("maven", "gradle") and standard:
+    # Maven/Gradle: only what the build packages - src/main plus source/resource folders declared in pom.xml / build.gradle
+    roots = ["src/main"] + list(unit.src_dirs)
+    if unit.kind in ("maven", "gradle") and (standard or len(roots) > 1):
         for f in sorted(d.iterdir()):
             if f.is_file() and (is_build_or_docker(f.name) or f.name in ("lombok.config",)):
                 files.append(f)
         src = d / "src"
-        if src.is_dir():
+        if src.is_dir() and not skip_abs(src):
             for sub in sorted(src.iterdir()):
-                if sub.is_dir() and skip_abs(sub):
-                    continue
-                if sub.is_dir() and TEST_SRC_DIR.match(sub.name):
+                if sub.is_dir() and not skip_abs(sub) and TEST_SRC_DIR.match(sub.name):
                     stats["test_dirs"].append(sub)
-                    continue
-                roots = [sub] if sub.is_dir() else []
-                if sub.is_file():
-                    files.append(sub)
-                for r in roots:
-                    for dirpath, dirnames, filenames in os.walk(r):
-                        dp = Path(dirpath)
-                        keep = []
-                        for x in dirnames:
-                            if x in NOISE_DIRS or skip_abs(dp / x) or (dp / x).resolve() in child_units:
-                                continue
-                            keep.append(x)
-                        dirnames[:] = keep
-                        for fn in filenames:
-                            if TEST_FILE.match(fn):
-                                stats["test_files"] += 1
-                                continue
-                            files.append(dp / fn)
+        seen = set()
+        for r in roots:
+            rd = d / r
+            chain = [d / "/".join(r.split("/")[:k + 1]) for k in range(len(r.split("/")))]
+            if not rd.is_dir() or any(skip_abs(c) or c.resolve() in child_units for c in chain):
+                continue
+            for dirpath, dirnames, filenames in os.walk(rd):
+                dp = Path(dirpath)
+                keep = []
+                for x in dirnames:
+                    if x in NOISE_DIRS or skip_abs(dp / x) or (dp / x).resolve() in child_units:
+                        continue
+                    keep.append(x)
+                dirnames[:] = keep
+                for fn in filenames:
+                    if TEST_FILE.match(fn):
+                        stats["test_files"] += 1
+                        continue
+                    if (dp / fn) not in seen:
+                        seen.add(dp / fn)
+                        files.append(dp / fn)
         return files
+    if strict and unit.kind in ("maven", "gradle"):   # Maven/Gradle filter: no packaged sources -> build file and Dockerfile only
+        return [f for f in sorted(d.iterdir()) if f.is_file() and (is_build_or_docker(f.name) or f.name in ("lombok.config",))]
     # generic
     for dirpath, dirnames, filenames in os.walk(d):
         dp = Path(dirpath)
@@ -2114,7 +2167,7 @@ def is_chart_test(path: Path) -> bool:
 
 
 def run_prod_code(repo: Path, out: Path, charts: list[Path], rel, args, skip: set[Path], extra: dict | None = None,
-                  sel: "HelmSelection | None" = None, image_map: dict | None = None) -> dict:
+                  sel: "HelmSelection | None" = None, image_map: dict | None = None, mg: bool = False) -> dict:
     use_manifests = args.manifests or not charts
     images = collect_images(charts, repo, rel, use_manifests, skip)
     for ref, locs in (extra or {}).items():
@@ -2183,23 +2236,27 @@ def run_prod_code(repo: Path, out: Path, charts: list[Path], rel, args, skip: se
             for r_ in [m["image"]] + m["variants"]:
                 locs |= images.get(r_, set())
             m["active"] = sel.on(key) and any(sel.source_active(l) for l in locs)
-            if m["active"] and u.path not in excluded and u not in active_start:
+            if m["active"] and u.path not in excluded and u not in active_start and (not mg or u.kind in MG_KINDS):
                 active_start.append(u)
         start = active_start
         chosen, parents = unit_closure(start, units, excluded)
         parents -= excluded
     else:
+        if mg:
+            start = [u for u in start if u.kind in MG_KINDS]
         chosen, parents = unit_closure(start, units)
+    if mg:                                   # Maven/Gradle filter: other module kinds are not taken over
+        chosen = {p: w for p, w in chosen.items() if units[p].kind in MG_KINDS}
     stats = {"test_dirs": [], "test_files": 0}
     to_copy: dict[Path, str] = {}
     for path, why in chosen.items():
-        for f in prod_files(units[path], units, stats):
+        for f in prod_files(units[path], units, stats, mg):
             to_copy.setdefault(f, f"{rel(path)} ({why})")
     for p in parents:
         for bf in ("pom.xml",):
             if (p / bf).is_file():
                 to_copy.setdefault(p / bf, f"{rel(p)} (parent/BOM pom)")
-    for p in sorted(parents, key=lambda x: "" if rel(x) == "." else rel(x)):
+    for p in sorted(set(parents) | set(chosen), key=lambda x: "" if rel(x) == "." else rel(x)):   # a chosen Gradle root too
         for f in gradle_root_files(p, repo, skip):
             to_copy.setdefault(f, f"{rel(p)} (Gradle root build)")
     # reasons in the browser's wording (used by --baseline)
@@ -2207,12 +2264,12 @@ def run_prod_code(repo: Path, out: Path, charts: list[Path], rel, args, skip: se
     rp = lambda x: "(root)" if rel(x) == "." else rel(x)
     for path, why in chosen.items():
         w = "deployed" if why == "deployed image" else ("sub" + why if why.startswith("module of ") else why)
-        for f in prod_files(units[path], units, {"test_dirs": [], "test_files": 0}):
+        for f in prod_files(units[path], units, {"test_dirs": [], "test_files": 0}, mg):
             PROD_REASONS.setdefault(rel(f), f"{rp(path)} – {w}")
     for p in parents:
         if (p / "pom.xml").is_file():
             PROD_REASONS.setdefault(rel(p / "pom.xml"), f"{rp(p)} – parent/BOM POM")
-    for p in sorted(parents, key=lambda x: "" if rel(x) == "." else rel(x)):
+    for p in sorted(set(parents) | set(chosen), key=lambda x: "" if rel(x) == "." else rel(x)):   # a chosen Gradle root too
         for f in gradle_root_files(p, repo, skip):
             PROD_REASONS.setdefault(rel(f), f"{rp(p)} – Gradle root build")
 
@@ -2254,7 +2311,74 @@ def run_prod_code(repo: Path, out: Path, charts: list[Path], rel, args, skip: se
         "_ctx": {"units": sorted("" if rel(u) == "." else rel(u) for u in units if inside(u, repo)),
                  "chosen": sorted("" if rel(u) == "." else rel(u) for u in chosen),
                  "chart_tests": sorted(rel(f) for c in charts if (c / "templates").is_dir()
-                                       for f in (c / "templates").rglob("*") if f.is_file() and is_chart_test(f))},
+                                       for f in (c / "templates").rglob("*") if f.is_file() and is_chart_test(f)),
+                 "mg_units": sorted("" if rel(u) == "." else rel(u) for u, x in units.items() if inside(u, repo) and x.kind in MG_KINDS) if mg else None,
+                 "only_mg": False},
+    }
+
+
+MG_KINDS = ("maven", "gradle")
+
+
+def mg_prod_code(repo: Path, out: Path, rel, args, skip: set[Path], sel: "HelmSelection | None" = None) -> dict:
+    """Maven/Gradle filter without Helm: production code of every Maven/Gradle module that is not a test module."""
+    units = index_units(repo, skip)
+    relp = lambda u: "" if rel(u.path) == "." else rel(u.path)
+    excluded = {p for p, u in units.items() if sel is not None and not sel.on("m:" + relp(u))}
+    start = sorted([u for u in units.values() if u.kind in MG_KINDS and _app_ok(u, repo) and u.path not in excluded], key=relp)
+    chosen, parents = unit_closure(start, units, excluded)
+    parents -= excluded
+    chosen = {p: w for p, w in chosen.items() if units[p].kind in MG_KINDS}
+    stats = {"test_dirs": [], "test_files": 0}
+    to_copy: dict[Path, str] = {}
+    PROD_REASONS.clear()
+    rp = lambda x: "(root)" if rel(x) == "." else rel(x)
+    for path, why in chosen.items():
+        w = "Maven/Gradle module" if why == "deployed image" else ("sub" + why if why.startswith("module of ") else why)
+        for f in prod_files(units[path], units, stats, True):
+            to_copy.setdefault(f, w)
+            PROD_REASONS.setdefault(rel(f), f"{rp(path)} – {w}")
+    for p in parents:
+        if (p / "pom.xml").is_file():
+            to_copy.setdefault(p / "pom.xml", "parent/BOM pom")
+            PROD_REASONS.setdefault(rel(p / "pom.xml"), f"{rp(p)} – parent/BOM POM")
+    for p in sorted(set(parents) | set(chosen), key=lambda x: "" if rel(x) == "." else rel(x)):   # a chosen Gradle root too
+        for f in gradle_root_files(p, repo, skip):
+            to_copy.setdefault(f, "Gradle root build")
+            PROD_REASONS.setdefault(rel(f), f"{rp(p)} – Gradle root build")
+    n = 0
+    for f in sorted(to_copy, key=rel):
+        rf = f.resolve()
+        if not rf.is_file() or not inside(rf, repo):
+            continue
+        dest = (out / rel(f)).resolve()
+        if not inside(dest, out):
+            continue
+        if not args.dry_run:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(rf, dest)
+        n += 1
+    print(f"\n=== Maven/Gradle production code ({'dry run' if args.dry_run else 'copied'}) ===")
+    print(f"Modules: {len(chosen)} ({len(start)} Maven/Gradle modules + {len(chosen) - len([u for u in start if u.path in chosen])} "
+          f"internal dependencies), {len(parents)} parent/BOM poms")
+    for p, w in sorted(chosen.items(), key=lambda x: rel(x[0])):
+        print(f"  = {rp(p)} [{units[p].kind}] {w}")
+    print(f"Files: {n}  |  excluded test dirs: {len(stats['test_dirs'])}, test files: {stats['test_files']}")
+    if not chosen:
+        print("Hint: no Maven/Gradle module found (pom.xml / build.gradle with src/main).")
+    return {
+        "images_built_here": [], "images_external": [],
+        "modules": {rel(p): w for p, w in sorted(chosen.items(), key=lambda x: rel(x[0]))},
+        "parent_poms": sorted(rel(p) for p in parents),
+        "files": n,
+        "excluded_test_dirs": sorted(rel(p) for p in stats["test_dirs"]),
+        "excluded_test_files": stats["test_files"],
+        "_files": sorted(rel(f) for f in to_copy if f.resolve().is_file() and inside(f.resolve(), repo)),
+        "_ctx": {"units": sorted("" if rel(u) == "." else rel(u) for u in units if inside(u, repo)),
+                 "chosen": sorted("" if rel(u) == "." else rel(u) for u in chosen),
+                 "chart_tests": [],
+                 "mg_units": sorted("" if rel(u) == "." else rel(u) for u, x in units.items() if inside(u, repo) and x.kind in MG_KINDS),
+                 "only_mg": True},
     }
 
 
@@ -2289,6 +2413,9 @@ RULE_SCOPE_DE = {"files": "Files", "dirs": "Folders", "both": "Files + folders",
 RULE_ACTION_DE = {"delete": "delete", "flatten": "dissolve folder", "keep": "keep"}
 RULE_AREA_DE = {"all": "everywhere", "charts": "only in Helm charts", "outside": "outside Helm charts"}
 HELM_RULE = "Helm filter: not deployed"
+HELM_LABEL = {"rule": HELM_RULE, "prefix": "Helm: ", "exception": "exception to the Helm filter", "none": "not part of any deployed module"}
+MG_LABEL = {"rule": "Maven/Gradle filter: not production code", "prefix": "Maven/Gradle: ",
+            "exception": "exception to the Maven/Gradle filter", "none": "not part of any Maven/Gradle module"}
 SPECIAL_WORDS = {"test": TEST_TOKEN_WORDS, "prod": PROD_TOKEN_WORDS}
 
 
@@ -2346,10 +2473,11 @@ def compile_rule(r: dict):
 
 
 def rules_plan(files: list[str], dirs: list[str], rules: list[dict], overrides: dict | None = None,
-               prod_map: set | None = None, note_fn=None) -> dict:
+               prod_map: set | None = None, note_fn=None, label: dict | None = None) -> dict:
     """Decide for every file: keep | delete | move | rule-keep. Paths are relative, '/'-separated.
     overrides: manual decisions with top priority - {"a/b.txt": "keep"|"delete", "a/dir/": "keep"}."""
     overrides = overrides or {}
+    label = label or HELM_LABEL
     compiled, errors = [], []
     for i, r in enumerate(rules):
         if not r.get("enabled", True):
@@ -2463,13 +2591,13 @@ def rules_plan(files: list[str], dirs: list[str], rules: list[dict], overrides: 
             continue
         if prod_map is not None and f not in prod_map and kind != "protect":
             if not keep:
-                entries.append({"path": f, "action": "delete", "rule": HELM_RULE, "helm": True,
-                                "note": note_fn(f) if note_fn else "not part of any deployed module"})
+                entries.append({"path": f, "action": "delete", "rule": label["rule"], "helm": True,
+                                "note": note_fn(f) if note_fn else label["none"]})
                 if kind in ("delete", "flatten"):
                     counts[info["dir"]] += 1
                 continue
             if not kind:
-                entries.append({"path": f, "action": "rule-keep", "rule": keep, "note": "exception to the Helm filter"})
+                entries.append({"path": f, "action": "rule-keep", "rule": keep, "note": label["exception"]})
                 continue
         if kind == "protect":
             entries.append({"path": f, "action": "keep", "rule": info["rule"], "note": f"folder {info['dir']}/ protected"})
@@ -2940,7 +3068,7 @@ def file_ext(name: str) -> str:
 
 
 def baseline_doc(entries: list[dict], source: str, root: str, output_zip: str | None, helm: bool, rules: list[str],
-                 skipped: list[str] | None = None, skip_list: list[str] | None = None) -> dict:
+                 skipped: list[str] | None = None, skip_list: list[str] | None = None, mg: bool = False) -> dict:
     """Every file and folder with status keep/delete - same format as 'Baseline (JSON)' in only-prod-files.html."""
     files, folders = [], {}
     for e in sorted(entries, key=lambda x: x["path"]):
@@ -2977,7 +3105,8 @@ def baseline_doc(entries: list[dict], source: str, root: str, output_zip: str | 
     keep_n = sum(1 for f in files if f["prod"])
     return {"format": "only-prod-files/baseline", "version": 1, "tool_version": __version__, "tool_url": PROJECT_URL,
             "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "source": {"zip": source, "root": root}, "output_zip": output_zip, "helm_filter": bool(helm), "rules": rules,
+            "source": {"zip": source, "root": root}, "output_zip": output_zip, "helm_filter": bool(helm),
+            "maven_gradle_filter": bool(mg), "rules": rules,
             "skip_list": list(skip_list or []),
             "summary": {"files": len(files), "keep": keep_n, "delete": len(files) - keep_n, "folders": len(folder_rows),
                         "skipped_folders": len(skipped_rows)},
@@ -2993,11 +3122,11 @@ def write_baseline(args, out: Path, report: dict) -> None:
     if LAST_PLAN:
         def reason(e):
             if LAST_PLAN["helm"] and e["action"] == "keep" and not e.get("rule") and not e.get("note"):
-                return "Helm: " + PROD_REASONS.get(e["path"], "Helm chart file")
+                return LAST_PLAN.get("prefix", "Helm: ") + PROD_REASONS.get(e["path"], "Helm chart file")
             return " · ".join(x for x in (e.get("rule"), e.get("note")) if x)
         entries = [{"path": e["path"], "keep": e["action"] != "delete", "target": e.get("to"), "reason": reason(e)}
                    for e in LAST_PLAN["entries"]]
-        rules, helm = LAST_PLAN["rules"], LAST_PLAN["helm"]
+        rules, helm = LAST_PLAN["rules"], LAST_PLAN["helm"] and bool(args.prod_code)
     else:                                   # no rule step: kept = copied 1:1 into the output folder
         entries = []
         outr = out.resolve()
@@ -3023,7 +3152,8 @@ def write_baseline(args, out: Path, report: dict) -> None:
         dirnames[:] = keep_d
     skip_list = [x.strip() for x in args.skip_dirs.split(",") if x.strip()] if args.skip_dirs is not None else sorted(SKIP_DIRS)
     doc = baseline_doc(entries, args.source_name or repo.name, repo.name,
-                       Path(report["zip"]).name if report.get("zip") else None, helm, rules, skipped, skip_list)
+                       Path(report["zip"]).name if report.get("zip") else None, helm, rules, skipped, skip_list,
+                       bool(getattr(args, "maven_gradle", False)))
     Path(args.baseline).parent.mkdir(parents=True, exist_ok=True)
     Path(args.baseline).write_text(json.dumps(doc, indent=2, ensure_ascii=False), encoding="utf-8")
     s_ = doc["summary"]
@@ -3031,18 +3161,33 @@ def write_baseline(args, out: Path, report: dict) -> None:
           f"{s_['skipped_folders']} skipped)")
 
 
-def non_prod_note(path: str, unit_dirs: list[str], chosen: set, chart_tests: set) -> str:
+def non_prod_note(path: str, unit_dirs: list[str], chosen: set, chart_tests: set, mg_units: set | None = None,
+                  only_mg: bool = False) -> str:
     """Why a file is not prod (same wording as only-prod-files.html)."""
     if path in chart_tests:
         return "Helm test pod"
     u = next((d for d in unit_dirs if d == "" or path.startswith(d + "/")), None)
+    if u is not None and u not in chosen and mg_units is not None:
+        lab = u or "(root)"
+        if u not in mg_units:
+            return f"not a Maven/Gradle module ({lab})"
+        if only_mg:
+            segs = [x for x in u.split("/") if x]
+            if segs and (TESTLIKE_NAME.search(segs[-1]) or testlike_path(segs)):
+                return f"test module ({lab})"
+            if not (path[len(u) + 1:] if u else path).startswith("src/"):
+                return f"not production code of {lab}"
     if u is None or u not in chosen:
-        return "not part of any deployed module"
+        return "not part of any Maven/Gradle module" if only_mg else "not part of any deployed module"
     parts = (path[len(u) + 1:] if u else path).split("/")
     name, label = parts[-1], u or "(root)"
     test = (parts[0] == "src" and len(parts) > 2 and bool(TEST_SRC_DIR.match(parts[1]))) or testlike_path(parts[:-1]) \
         or bool(TEST_FILE.match(name)) or bool(JVM_TEST_FILE.match(name))
-    return f"test code of {label}" if test else f"not production code of {label}"
+    if test:
+        return f"test code of {label}"
+    if parts[0] == "src" and len(parts) > 1 and not (len(parts) > 2 and parts[1] == "main"):
+        return f"not packaged by Maven/Gradle ({label})"
+    return f"not production code of {label}"
 
 
 def note_fn_from(prod: dict | None):
@@ -3051,11 +3196,13 @@ def note_fn_from(prod: dict | None):
         return None
     dirs = sorted(ctx["units"], key=lambda d: (-len(d), d))
     chosen, tests = set(ctx["chosen"]), set(ctx["chart_tests"])
-    return lambda f: non_prod_note(f, dirs, chosen, tests)
+    mgu = set(ctx["mg_units"]) if ctx.get("mg_units") is not None else None
+    only = bool(ctx.get("only_mg"))
+    return lambda f: non_prod_note(f, dirs, chosen, tests, mgu, only)
 
 
 def plan_step(repo: Path, out: Path, rel, rules: list[dict], overrides: dict, prod_set: set | None,
-              copied_now: set[str], dry_run: bool, note_fn=None) -> dict:
+              copied_now: set[str], dry_run: bool, note_fn=None, label: dict | None = None) -> dict:
     """Apply browser rules like only-prod-files.html: plan over all repository files, prod_set = Helm filter."""
     files, dirs = [], []
     for dirpath, dirnames, filenames in os.walk(repo):
@@ -3065,10 +3212,10 @@ def plan_step(repo: Path, out: Path, rel, rules: list[dict], overrides: dict, pr
             dirs.append((dp / d).relative_to(repo).as_posix())
         for fn in filenames:
             files.append((dp / fn).relative_to(repo).as_posix())
-    pl = rules_plan(files, dirs, rules, overrides, prod_set, note_fn if prod_set is not None else None)
+    pl = rules_plan(files, dirs, rules, overrides, prod_set, note_fn if prod_set is not None else None, label)
     LAST_PLAN.clear()
     LAST_PLAN.update(entries=pl["entries"], rules=[rule_label(i, r) + ("" if r.get("enabled", True) else " (off)") for i, r in enumerate(rules)],
-                     helm=prod_set is not None)
+                     helm=prod_set is not None, prefix=(label or HELM_LABEL)["prefix"])
     desired = {r["to"]: r["from"] for r in pl["remaining"]}
     if not dry_run:
         for f in copied_now - set(desired):
@@ -3135,6 +3282,10 @@ def main() -> int:
     ap.add_argument("--skip-dirs", help="comma-separated skip list: a name or name glob (node_modules, *.egg-info) skips that folder "
                                          "everywhere; an entry with / is a path from the repository root (docs/*, frontend/build/*, "
                                          "**/generated) (default: .git,node_modules,target,build,.gradle,.idea,__pycache__,.venv,venv,dist)")
+    ap.add_argument("--maven-gradle", action="store_true",
+                    help="Maven/Gradle filter: keep only the production code of Maven/Gradle modules (what the build packages, "
+                         "plus parent/BOM poms and the Gradle root build). With --prod-code: only the Maven/Gradle modules of "
+                         "deployed images; alone: every Maven/Gradle module that is not a test module")
     ap.add_argument("--all-files", action="store_true",
                     help="no Helm filter: start from every file of the repository (rules decide what is removed)")
     ap.add_argument("--zip", action="store_true",
@@ -3158,6 +3309,10 @@ def main() -> int:
             print("note: the rule configuration has the Helm filter switched on - add --prod-code to keep only deployed code")
     if args.all_files and args.prod_code:
         ap.error("--all-files and --prod-code exclude each other")
+    if args.all_files and args.maven_gradle:
+        ap.error("--all-files and --maven-gradle exclude each other")
+    if cfg is not None and cfg["mavenGradle"] and not args.maven_gradle:
+        print("note: the rule configuration has the Maven/Gradle filter switched on - add --maven-gradle")
     global SKIP_DIRS
     if args.skip_dirs is not None:
         SKIP_DIRS = {x.strip() for x in args.skip_dirs.split(",") if x.strip()}
@@ -3193,11 +3348,24 @@ def main() -> int:
     global INCLUDE_GENERATED, SKIP_ROOT
     INCLUDE_GENERATED = args.include_generated
     SKIP_ROOT = repo
+    if args.maven_gradle and not args.prod_code:          # Maven/Gradle filter without Helm
+        sel0 = HelmSelection(cfg["helmSelection"], [], [], [], []) if cfg is not None and cfg["helmSelection"] else None
+        prod = mg_prod_code(repo, out, rel, args, {out}, sel0)
+        rep = {"repository": str(repo), "output": str(out), "dry_run": args.dry_run, "charts": [], "prod_code": prod}
+        dropped = drop_step()
+        if cfg is not None:
+            dropped = plan_step(repo, out, rel, rules, overrides, set(prod["_files"]), set(prod["_files"]), args.dry_run,
+                                note_fn_from(prod), MG_LABEL)
+            print_drop(dropped)
+        if dropped:
+            rep["test_names_removed"] = dropped
+        write_reports(rep, args, out)
+        return 0 if prod["modules"] else 2
     charts = discover_charts(repo, args.chart, {out})
     if not charts and args.prod_code:
         print(f"No Helm chart found in {repo}; reading images from Kubernetes manifests instead.")
         sel0 = HelmSelection(cfg["helmSelection"], [], [], [], []) if cfg is not None and cfg["helmSelection"] else None
-        prod = run_prod_code(repo, out, [], rel, args, {out}, None, sel0, cfg["imageMap"] if cfg else None)
+        prod = run_prod_code(repo, out, [], rel, args, {out}, None, sel0, cfg["imageMap"] if cfg else None, args.maven_gradle)
         rep = {"repository": str(repo), "output": str(out), "dry_run": args.dry_run, "charts": [], "prod_code": prod}
         dropped = drop_step()
         if cfg is not None:
@@ -3329,7 +3497,8 @@ def main() -> int:
             print(f"  [inline values] {w}")
         for h_ in hidden_skipped:
             print(f"  [skipped dir] {h_}  -> not analysed; use --include-generated")
-    prod = run_prod_code(repo, out, sorted(seen), rel, args, {out}, hidden_imgs, sel, cfg["imageMap"] if cfg else None) if args.prod_code else None
+    prod = run_prod_code(repo, out, sorted(seen), rel, args, {out}, hidden_imgs, sel, cfg["imageMap"] if cfg else None,
+                         args.maven_gradle) if args.prod_code else None
     dropped = drop_step()
     if cfg is not None or args.all_files:
         copied_now = {c["file"] for c in copied} | set(prod["_files"] if prod else [])
