@@ -44,11 +44,11 @@ code that actually runs:
 Static analysis only: Helm templates are not executed; third-party libraries
 are not copied, only code from the repository.
 
-Version 1.5 - https://github.com/NoAuthZone/Only-Prod-Files
+Version 1.6 - https://github.com/NoAuthZone/Only-Prod-Files
 """
 from __future__ import annotations
 
-__version__ = "1.5"
+__version__ = "1.6"
 PROJECT_URL = "https://github.com/NoAuthZone/Only-Prod-Files"
 
 import argparse
@@ -1270,8 +1270,21 @@ def tpl_image_at(raw: str, text: str, idx: int, ctx) -> str:
 
 
 def tpl_images_from(text: str, where: str, ctx) -> None:
+    bt = blank_actions(text)
+    plain_ok = {bt.count("\n", 0, m.start()) + 1 for m in IMAGE_LINE.finditer(bt) if image_basename(m.group(1))}
     for m in TPL_IMAGE_RAW.finditer(text):
         img = tpl_image_at(m.group(1), text, m.start(), ctx)
+        line_no = text.count("\n", 0, m.start()) + 1
+        if not img and line_no not in plain_ok:
+            cn = container_name(text, m.start())
+            if "{{" in cn:
+                c2 = dict(ctx, dot=_tpl_dot(text, m.start()))
+                c2["vars"] = _tpl_vars_before(text, m.start(), c2)
+                cn = _tpl_text(re.sub(r"""^["']|["']$""", "", cn), c2, 0)
+            cn = re.sub(r"""^["']|["']$""", "", cn)
+            cands = list(dict.fromkeys(x for x in (cn, ctx["name"]) if x and re.fullmatch(r"[A-Za-z0-9._-]+", x)))
+            if cands:
+                PIPELINE_LINES.append({"file": where, "line": line_no, "cands": cands})
         if img:
             TPL_CANDIDATES.setdefault(img, set()).add(f"{where}:{text.count(chr(10), 0, m.start()) + 1}")
 
@@ -1606,6 +1619,7 @@ class Unit:
         self.deps: list[tuple[str, str]] = []  # (group, artifact) or ("", gradle-path)
         self.parent: tuple[str, str] | None = None
         self.groot: Path | None = None   # Gradle: directory of settings.gradle
+        self.app = False                 # builds a runnable application (Dockerfile, jib, Spring Boot, Quarkus, application/war)
         self.aliases: set[str] = {name.lower()}
 
 
@@ -1697,7 +1711,80 @@ def index_units(repo: Path, skip: set[Path]) -> dict[Path, Unit]:
         if f.name.lower().startswith("dockerfile") or f.name in ("package.json", "go.mod", "pyproject.toml",
                                                                  "setup.py", "requirements.txt", "Cargo.toml"):
             units[d] = Unit(d.name, d, "generic")
+    docker_dirs = {f.parent.resolve() for f in walk_files(repo, skip) if f.name.lower().startswith("dockerfile")}
+    for u in units.values():
+        app = u.path in docker_dirs
+        if not app and u.kind == "maven" and u.packaging != "pom" and (u.path / "pom.xml").is_file():
+            app = bool(APP_POM.search((u.path / "pom.xml").read_text(encoding="utf-8", errors="replace")))
+        if not app and u.kind == "gradle":
+            app = any((u.path / bf).is_file() and APP_GRADLE.search((u.path / bf).read_text(encoding="utf-8", errors="replace"))
+                      for bf in ("build.gradle", "build.gradle.kts"))
+        u.app = app
     return units
+
+
+APP_POM = re.compile(r"jib-maven-plugin|spring-boot-maven-plugin|quarkus-maven-plugin|<packaging>\s*war\s*<")
+APP_GRADLE = re.compile(r"""org\.springframework\.boot|com\.google\.cloud\.tools\.jib|io\.quarkus|["']application["']|^\s*application\s*$|\bapplication\s*\{|["']war["']|^\s*war\s*$""", re.M)
+PIPELINE_LINES: list = []   # unresolved image lines: {"file", "line", "cands"}
+
+
+def container_name(text: str, idx: int) -> str:
+    """'- name: x' of the container whose image: line starts at idx (same as containerName in the browser)."""
+    before = text[:idx].split("\n")
+    rest = text[idx:].split("\n")
+    img_line = rest[0]
+    m0 = re.search(r"\S", img_line)
+    ind = m0.start() if m0 else -1
+    if re.match(r"^\s*-\s*image:", img_line):
+        for ln in rest[1:8]:
+            m = re.match(r"^(\s*)name:\s*(.+?)\s*$", ln)
+            if m and len(m.group(1)) == ind + 2:
+                return m.group(2)
+            if ln.strip() and re.search(r"\S", ln).start() <= ind:
+                break
+        return ""
+    for ln in reversed(before[-13:-1]):
+        m = re.match(r"^(\s*)-\s*name:\s*(.+?)\s*$", ln)
+        if m and len(m.group(1)) + 2 == ind:
+            return m.group(2)
+        if ln.strip() and re.search(r"\S", ln).start() < ind - 2:
+            break
+    return ""
+
+
+def pipeline_plan(images: dict, units: dict, skaf: dict, ci_hints: dict, repo: Path):
+    """Images only the pipeline knows: unresolved image line -> container/chart name -> module; or the only application."""
+    extra: dict[str, set] = {}
+    forced: dict[str, Unit] = {}
+    lines = sorted(PIPELINE_LINES, key=lambda x: (x["file"], x["line"]))
+    if not lines:
+        return extra, forced
+    known = {image_basename(r) for r in images if image_basename(r)}
+    covered = {u.path for u in (match_image(b_, units, skaf, ci_hints, repo)[0] for b_ in known) if u}
+    for pl in lines:
+        for c in pl["cands"]:
+            base = image_basename(c)
+            if not base:
+                continue
+            if base in known:
+                break
+            u = match_image(base, units, skaf, ci_hints, repo)[0]
+            if u:
+                if u.path not in covered:
+                    extra.setdefault(c, set()).add(f"{pl['file']}:{pl['line']}")
+                    known.add(base)
+                    covered.add(u.path)
+                break
+    own = any(image_basename(r) and match_image(image_basename(r), units, skaf, ci_hints, repo)[0] for r in list(images) + list(extra))
+    if not own:
+        relp = lambda u: "" if not inside(u.path, repo) or u.path == repo.resolve() else u.path.relative_to(repo.resolve()).as_posix()
+        apps = sorted([u for u in units.values() if u.app and not TESTLIKE_NAME.search(u.name)
+                       and not testlike_path([x for x in relp(u).split("/") if x])], key=relp)
+        c = next((x for x in lines[0]["cands"] if image_basename(x)), None)
+        if len(apps) == 1 and c:
+            extra.setdefault(c, set()).add(f"{lines[0]['file']}:{lines[0]['line']}")
+            forced[image_basename(c)] = apps[0]
+    return extra, forced
 
 
 def skaffold_map(repo: Path, skip: set[Path]) -> dict[str, Path]:
@@ -1931,11 +2018,18 @@ def run_prod_code(repo: Path, out: Path, charts: list[Path], rel, args, skip: se
     matched, external, start = [], [], []
     seen_pairs = {}
     image_map = image_map or {}
+    pipe_extra, pipe_forced = pipeline_plan(images, units, skaf, ci_hints, repo)
+    for ref, locs_ in pipe_extra.items():
+        images.setdefault(ref, set()).update(locs_)
     for ref in sorted(images):
         base = image_basename(ref)
         if not base:
             continue
         unit, how = match_image(base, units, skaf, ci_hints, repo)
+        if base in pipe_forced:
+            unit, how = pipe_forced[base], "pipeline (only app)"
+        elif ref in pipe_extra and unit:
+            how = "pipeline · " + how
         if unit:
             units.setdefault(unit.path, unit)
         if base in image_map:                       # manual mapping from the browser ("Module (code to load)")
@@ -2426,6 +2520,9 @@ SENSITIVE_PATH = re.compile(r"(?i)\.(keytab|jks|p12|pfx|pem|key|crt|cer|kdb|keys
 
 def _de_match(how: str) -> str:
     how = str(how)
+    m = re.match(r"pipeline · (.*)$", how)
+    if m:
+        return "pipeline · " + _de_match(m.group(1))
     return {"name": "Name", "name (suffix)": "Name (without suffix)", "skaffold": "Skaffold", "ci": "CI"}.get(how, how)
 
 

@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Only Prod Files 1.5 – rules, Helm analysis, log</title>
+<title>Only Prod Files 1.6 – rules, Helm analysis, log</title>
 <style>
 :root{--bg:#f7f7f5;--fg:#1d1d1b;--muted:#6b6b66;--card:#fff;--line:#e3e2dc;--accent:#2f5d8a;--accentfg:#fff;
 --ok:#2e7d4f;--okbg:#e6f3ea;--warn:#9a6200;--warnbg:#fbf0dc;--crit:#b3261e;--critbg:#fbe4e2;--info:#2f5d8a;--infobg:#e4edf6;--mark:#fff1a8}
@@ -109,13 +109,13 @@ details.helm-chart>summary{cursor:pointer;padding:4px 0}
 .loc:hover{color:var(--accent)}
 footer{color:var(--muted);font-size:12px;margin-top:24px}
 </style>
-<script>const APP_VERSION = "1.5", APP_URL = "https://github.com/NoAuthZone/Only-Prod-Files";</script>
+<script>const APP_VERSION = "1.6", APP_URL = "https://github.com/NoAuthZone/Only-Prod-Files";</script>
 <script>(function(){try{var t=localStorage.getItem('opf.theme');if(t==='light'||t==='dark')document.documentElement.setAttribute('data-theme',t);}catch(e){}})();</script>
 </head>
 <body>
 <div class="theme" role="group" aria-label="Theme"><button type="button" data-theme-set="auto" title="Follow system setting">Auto</button><button type="button" data-theme-set="light">Light</button><button type="button" data-theme-set="dark">Dark</button></div>
 <main>
-<h1>Only Prod Files <span class="ver">v1.5</span></h1>
+<h1>Only Prod Files <span class="ver">v1.6</span></h1>
 <p class="sub">Load a ZIP file or folder, apply rules, analyse Helm charts and create a cleaned ZIP. Everything runs locally in your browser. · <a href="https://github.com/NoAuthZone/Only-Prod-Files" target="_blank" rel="noopener noreferrer">GitHub</a></p>
 
 <section class="card">
@@ -225,7 +225,7 @@ footer{color:var(--muted);font-size:12px;margin-top:24px}
   </div>
 </div>
 
-<footer>Rules identical to <span class="mono">helm_project_files.py --rules</span> (export via "Export rules"). Files are only deleted after confirmation and only in the loaded folder.<br>Only Prod Files v1.5 · <a href="https://github.com/NoAuthZone/Only-Prod-Files" target="_blank" rel="noopener noreferrer">github.com/NoAuthZone/Only-Prod-Files</a></footer>
+<footer>Rules identical to <span class="mono">helm_project_files.py --rules</span> (export via "Export rules"). Files are only deleted after confirmation and only in the loaded folder.<br>Only Prod Files v1.6 · <a href="https://github.com/NoAuthZone/Only-Prod-Files" target="_blank" rel="noopener noreferrer">github.com/NoAuthZone/Only-Prod-Files</a></footer>
 </main>
 
 <script>
@@ -1021,7 +1021,7 @@ async function analyseHelm(){
   let curOrigin = null;
   const addChartFile = (p, origin) => { if (!origin || typeof origin !== "object") origin = null; const rp = realOf(p); H.chartFiles.add(rp); if (!H.origin.has(rp)) H.origin.set(rp, []); H.origin.get(rp).push(origin || curOrigin || {type: "chart", chart: null}); };
   const addImg = (ref, locText, where) => { if (!H.images.has(ref)) H.images.set(ref, []); H.images.get(ref).push({text: locText, file: where.file, line: where.line || 0}); };
-  H.tplImages = new Map(); H.imageLines = [];
+  H.tplImages = new Map(); H.imageLines = []; H.pipelineLines = [];
   const addTplImg = (ref, locText, where) => { if (!H.tplImages.has(ref)) H.tplImages.set(ref, []); H.tplImages.get(ref).push({text: locText, file: where.file, line: where.line || 0}); };
   for (const C of chartDirs) {
     curOrigin = {type: "chart", chart: C};
@@ -1063,7 +1063,17 @@ async function analyseHelm(){
         const plainAt = new Map();
         for (const m of blank.matchAll(IMAGE_LINE)) plainAt.set(blank.slice(0, m.index).split("\n").length, m[1]);
         const tplAt = new Map();
-        for (const m of text.matchAll(TPL_IMAGE_RAW)) { const img = tplImageAt(m[1], text, m.index, tctx); const line = text.slice(0, m.index).split("\n").length; tplAt.set(line, img); if (img) addTplImg(img, `${src}:${line}`, {file: src, line}); }
+        for (const m of text.matchAll(TPL_IMAGE_RAW)) {
+          const img = tplImageAt(m[1], text, m.index, tctx), line = text.slice(0, m.index).split("\n").length; tplAt.set(line, img);
+          if (img) addTplImg(img, `${src}:${line}`, {file: src, line});
+          else if (!(plainAt.has(line) && imageBasename(plainAt.get(line)))) {
+            let cn = containerName(text, m.index);
+            if (cn.includes("{{")) cn = tplText(cn.replace(/^["']|["']$/g, ""), {...tctx, dot: tplDot(text, m.index), vars: tplVarsBefore(text, m.index, tctx)}, 0);
+            cn = cn.replace(/^["']|["']$/g, "");
+            const cands = [...new Set([cn, tctx.name].filter(x => x && /^[A-Za-z0-9._-]+$/.test(x)))];
+            if (cands.length) H.pipelineLines.push({file: src, line, cands, loc: {text: `${src}:${line}`, file: src, line}});
+          }
+        }
         for (const m of text.matchAll(/^[ \t]*-?[ \t]*image:[ \t]*(.*)$/gm)) {
           const line = text.slice(0, m.index).split("\n").length;
           const plain = plainAt.has(line) && imageBasename(plainAt.get(line)) ? plainAt.get(line) : "", tpl = tplAt.get(line) || "";
@@ -1396,6 +1406,14 @@ async function indexUnits(files){
     if (b.toLowerCase().startsWith("dockerfile") || ["package.json", "go.mod", "pyproject.toml", "setup.py", "requirements.txt", "Cargo.toml"].includes(b))
       units.set(d, {name: baseName(d) || state.rootName, path: d, kind: "generic", packaging: "jar", modules: [], deps: [], aliases: new Set([(baseName(d) || state.rootName).toLowerCase()])});
   }
+  // which units build a runnable application (container): Dockerfile, jib, Spring Boot, Quarkus, application/war plugin
+  const dockerDirs = new Set(files.filter(f => baseName(f).toLowerCase().startsWith("dockerfile")).map(dirName));
+  for (const u of units.values()) {
+    let app = dockerDirs.has(u.path);
+    if (!app && u.kind === "maven" && u.packaging !== "pom") app = APP_POM.test(await readText(join(u.path, "pom.xml"), 4 * 1048576) || "");
+    if (!app && u.kind === "gradle") for (const bf of ["build.gradle", "build.gradle.kts"]) if (state.byPath.has(join(u.path, bf)) && APP_GRADLE.test(await readText(join(u.path, bf)) || "")) app = true;
+    u.app = app;
+  }
   return units;
 }
 
@@ -1418,6 +1436,35 @@ async function skaffoldMap(files){
   return out;
 }
 
+const APP_POM = /jib-maven-plugin|spring-boot-maven-plugin|quarkus-maven-plugin|<packaging>\s*war\s*</;
+const APP_GRADLE = /org\.springframework\.boot|com\.google\.cloud\.tools\.jib|io\.quarkus|["']application["']|^\s*application\s*$|\bapplication\s*\{|["']war["']|^\s*war\s*$/m;
+/* images that only the pipeline knows: unresolved image lines → container / chart name → module; or the only application of the repo */
+function pipelinePlan(H, units, skaf){
+  const extra = new Map(), forced = new Map(), lines = [...(H.pipelineLines || [])].sort((a, b) => cmp(a.file, b.file) || a.line - b.line);
+  if (!lines.length) return {extra, forced};
+  const known = new Set([...H.images.keys()].map(imageBasename).filter(Boolean));
+  const covered = new Set([...known].map(b => matchImage(b, units, skaf, H.ciHints)[0]).filter(Boolean).map(u => u.path));
+  for (const pl of lines) for (const c of pl.cands) {
+    const base = imageBasename(c); if (!base) continue;
+    if (known.has(base)) break;
+    const u = matchImage(base, units, skaf, H.ciHints)[0];
+    if (u) { if (!covered.has(u.path)) { if (!extra.has(c)) extra.set(c, []); extra.get(c).push(pl.loc); known.add(base); covered.add(u.path); } break; }
+  }
+  const own = [...H.images.keys()].concat([...extra.keys()]).some(r => { const b = imageBasename(r); return b && matchImage(b, units, skaf, H.ciHints)[0]; });
+  if (!own) {
+    const apps = [...units.values()].filter(u => u.app && !TESTLIKE_NAME.test(u.name) && !testlikePath((u.path || "").split("/").filter(Boolean))).sort((a, b) => cmp(a.path, b.path));
+    const c = lines[0].cands.find(x => imageBasename(x));
+    if (apps.length === 1 && c) { if (!extra.has(c)) extra.set(c, []); extra.get(c).push(lines[0].loc); forced.set(imageBasename(c), apps[0]); }
+  }
+  return {extra, forced};
+}
+function containerName(text, idx){   // "- name: x" of the container whose image: line starts at idx
+  const before = text.slice(0, idx).split("\n"), imgLine = text.slice(idx).split("\n")[0];
+  const ind = imgLine.search(/\S/), isItem = /^\s*-\s*image:/.test(imgLine);
+  if (isItem) { for (const ln of text.slice(idx).split("\n").slice(1, 8)) { const m = /^(\s*)name:\s*(.+?)\s*$/.exec(ln); if (m && m[1].length === ind + 2) return m[2]; if (ln.trim() && ln.search(/\S/) <= ind) break; } return ""; }
+  for (const ln of before.slice(-1 - 12, -1).reverse()) { const m = /^(\s*)-\s*name:\s*(.+?)\s*$/.exec(ln); if (m && m[1].length + 2 === ind) return m[2]; if (ln.trim() && ln.search(/\S/) < ind - 2) break; }
+  return "";
+}
 function matchImage(base, units, skaf, ci){
   if (skaf.has(base)) { const ctx = skaf.get(base); return [units.get(ctx) || {name: baseName(ctx) || state.rootName, path: ctx, kind: "generic", packaging: "jar", modules: [], deps: [], aliases: new Set()}, "Skaffold"]; }
   if (ci && ci.has(base)) { const u = ciUnit(ci.get(base), units); if (u) return [u, "CI"]; }
@@ -1542,9 +1589,12 @@ function buildImageList(H, units){
   const skaf = H.skaf, map = state.imgMap || {};
   const seenPairs = new Map();
   H.imageList = [];
-  for (const [ref, locs] of [...H.images.entries()].sort((a, b) => cmp(a[0], b[0]))) {
+  const pipe = pipelinePlan(H, units, skaf);
+  for (const [ref, locs] of [...H.images.entries(), ...pipe.extra.entries()].sort((a, b) => cmp(a[0], b[0]))) {
     const base = imageBasename(ref); if (!base) continue;
-    const auto = matchImage(base, units, skaf, H.ciHints);
+    let auto = matchImage(base, units, skaf, H.ciHints);
+    if (pipe.forced.has(base)) auto = [pipe.forced.get(base), "pipeline (only app)"];
+    else if (pipe.extra.has(ref) && auto[0]) auto = [auto[0], "pipeline · " + auto[1]];
     if (auto[0] && !units.has(auto[0].path)) units.set(auto[0].path, auto[0]);
     let [unit, how] = auto;
     if (Object.prototype.hasOwnProperty.call(map, base)) { const t = map[base]; if (t === "-") { unit = null; how = null; } else if (units.has(t)) { unit = units.get(t); how = "manual"; } }
